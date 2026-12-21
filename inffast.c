@@ -104,22 +104,16 @@ local Z_U8 load64(z_const unsigned char FAR *p) {
    caller advances out itself with out += len, which keeps the original
    output view's bounds. */
 local void
-copy_back(unsigned char *_Nullable out, unsigned dist, unsigned len) {
+copy_back(unsigned char *__bidi_indexable out, unsigned dist, unsigned len) {
     /* Safe C: out points into the output with room for len bytes plus the
-       fifteen the copies may write past; from is dist bytes back. The whole
-       copy is done under __unsafe with the buffers forged to their lengths,
-       since the overlapping copies read and write within [out - dist,
-       out + len + 15). */
+       fifteen the copies may write past; from is dist bytes back. Both
+       keep the bounds of the output buffer, so a dist or len that reaches
+       outside it traps. */
     unsigned char *stop;
     __unsafe {
-        unsigned char *o = __unsafe_forge_bidi_indexable(unsigned char *, out,
-            (z_size_t)len + 16);
-        unsigned char *from;
+        unsigned char *__bidi_indexable o = out;
+        unsigned char *__bidi_indexable from = out - dist;
         unsigned char *stp;
-        unsigned char *oo;
-        oo = out;
-        from = __unsafe_forge_bidi_indexable(unsigned char *,
-            oo - dist, (z_size_t)dist + len + 16);
         stp = o + len;
 
         if (dist >= 16) {               /* sixteen at a time, no overlap */
@@ -252,7 +246,7 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
     unsigned wsize;             /* window size or zero if not using window */
     unsigned whave;             /* valid bytes in the window */
     unsigned wnext;             /* window write index */
-    unsigned char FAR *window;  /* allocated sliding window, if wsize != 0 */
+    const unsigned char FAR *window;  /* allocated sliding window, if wsize != 0 */
 #if Z_INFLATE_FETCH != 8
     int back;                   /* decoding into the window: inflateBack() */
 #endif
@@ -267,7 +261,7 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
                                 /*  window position, window bytes to copy */
     unsigned len;               /* match length, unused bytes */
     unsigned dist;              /* match distance */
-    unsigned char FAR *from;    /* where to copy match from */
+    const unsigned char FAR *from;    /* where to copy match from */
 #if Z_INFLATE_FETCH == 64
     Z_U8 hold8;                 /* 64-bit bit buffer of the fast loop */
     z_const unsigned char FAR *last8;   /* two refills fit after in */
@@ -307,6 +301,12 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
     /* For inflateBack(), only use the loop at the end, which does not write
        past the end of the copy. */
     back = window != Z_NULL && out + strm->avail_out == window + wsize;
+#ifdef __SAFE_C__
+    /* No window yet: whave is 0, so nothing reads it, and a read that went
+       wrong would be out of bounds. */
+    static const unsigned char noWindow[1];
+    if (window == Z_NULL) window = noWindow;
+#endif
 #endif
     hold = state->hold;
     bits = state->bits;
@@ -322,10 +322,10 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
        literals and then a match, and copy_back() may write 15 bytes past the
        match). Each length/literal code starts with at least 56 bits in hold8,
        enough for a length/distance pair (at most 48 bits). */
-    /* Safe C: the fast loop copies matches from the window, so it needs the
-       window; without one (inflateBack into the caller's buffer) it is skipped
-       and the checked loop at the end runs. */
-    if (!back && window != Z_NULL &&
+    /* Safe C: with no window yet, window is noWindow above and whave is 0, so
+       the fast loop never copies from it. inflateBack() (back) uses the checked
+       loop at the end. */
+    if (!back &&
         strm->avail_in >= 16 && strm->avail_out >= 2 + 258 + 15) {
         last8 = in + (strm->avail_in - 16);
         end8 = out + (strm->avail_out - (2 + 258 + 15));

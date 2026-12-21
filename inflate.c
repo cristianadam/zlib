@@ -550,7 +550,9 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
        checked. (Each is checked on its own: a check on one does not narrow
        the other.) */
     if (put == Z_NULL) return Z_STREAM_ERROR;
+#ifdef __SAFE_C__  /* Z_IN() never returns null; this only tells the checker so */
     if (next == Z_NULL) return Z_STREAM_ERROR;
+#endif
     in = have;
     out = left;
     ret = Z_OK;

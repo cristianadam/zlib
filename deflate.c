@@ -141,35 +141,15 @@ Z_free_buf(z_streamp strm, void *_Nullable p) {
 }
 #define Z_FREE_BUF(strm, p) Z_free_buf((strm), (void *)(p))
 
-/* Safe C: copy n bytes from the input buffer into the state's window. The
-   source is a (possibly backward) pointer into the unchecked input borrow.
-   `in` is forged into a counted bidi view (the forge is the trusted step, in
-   a __unsafe block; the count self-assignment satisfies the count-group
-   rule), which lets the backward offset be computed in bounds. These are
-   function-level __unsafe. Trusted: the caller has checked the source range
-   against the available input (the bytes just copied are still in the input
-   buffer), and the destination is inside the owned window. `span` is the
-   size of the input buffer region `in` points into. */
-__unsafe __attribute__((unused)) static void
-Z_copy_in_window_supplant(deflate_state *s, const Bytef *in, z_size_t span) {
-    z_size_t n = span;
-    z_size_t n2 = n;   /* Safe C: the count-group rule wants an assignment to
-                           the count when the counted pointer is assigned; a
-                           copy from a second variable avoids the plain-build
-                           -Wself-assign. */
-    const Bytef *Z_COUNTED_BY(n) src;
-    src = __unsafe_forge_bidi_indexable(const Bytef *, in, n);
-    n = n2;
-    zmemcpy(s->window, src - s->w_size, s->w_size);
-}
-__unsafe __attribute__((unused)) static void
-Z_copy_in_window(deflate_state *s, const Bytef *in, unsigned n, z_size_t span) {
-    z_size_t sp = span;
-    z_size_t sp2 = sp;   /* Safe C: see Z_copy_in_window_supplant */
-    const Bytef *Z_COUNTED_BY(sp) src;
-    src = __unsafe_forge_bidi_indexable(const Bytef *, in, sp);
-    sp = sp2;
-    zmemcpy(s->window + s->strstart, src - n, n);
+/* Safe C: a view of the n input bytes that end at the cursor in. deflate_stored
+   copies input it has already consumed, so the bytes are behind next_in and
+   the view has to end at the cursor, not start there. Arithmetic on the plain
+   cursor is refused, so it is anchored first. Trusted: the caller has just
+   consumed at least n bytes of this input buffer. */
+__unsafe __attribute__((unused)) static const Bytef *Z_COUNTED_BY(n)
+Z_consumed_in(const Bytef *in, z_size_t n) {
+    const Bytef *end = __unsafe_forge_bidi_indexable(const Bytef *, in, 0);
+    return __unsafe_forge_bidi_indexable(const Bytef *, end - n, n);
 }
 
 /* Safe C: copy n bytes from the state's window to the stream output and
@@ -599,8 +579,9 @@ int ZEXPORT deflateInit2_(z_streamp strm, int level, int method,
             TRY_FREE(strm, window);
             TRY_FREE(strm, prev);
             TRY_FREE(strm, head);
-            s->status = FINISH_STATE;
             strm->msg = ERR_MSG(Z_MEM_ERROR);
+            ZFREE(strm, Z_VOIDPTR(strm->state));
+            strm->state = Z_NULL;
             return Z_MEM_ERROR;
         }
         _Set(s->window, s->window_size, window, (ulg)2 * w_size);
@@ -659,9 +640,12 @@ int ZEXPORT deflateInit2_(z_streamp strm, int level, int method,
         Bytef *_Nullable pending_buf;
         pending_buf = Z_ALLOC_BYTES(strm, litsize, LIT_BUFS);
         if (pending_buf == Z_NULL) {
-            s->status = FINISH_STATE;
             strm->msg = ERR_MSG(Z_MEM_ERROR);
-            deflateEnd (strm);
+            Z_FREE_BUF(strm, s->head);
+            Z_FREE_BUF(strm, s->prev);
+            Z_FREE_BUF(strm, s->window);
+            ZFREE(strm, Z_VOIDPTR(strm->state));
+            strm->state = Z_NULL;
             return Z_MEM_ERROR;
         }
         _Set(s->pending_buf, s->pending_buf_size, pending_buf,
@@ -1125,9 +1109,9 @@ z_size_t ZEXPORT deflateBound_z(z_streamp strm, z_size_t sourceLen) {
                 if (gh->extra != Z_NULL)
                     wraplen += 2 + gh->extra_len;
                 if (gh->name != Z_NULL)
-                    wraplen += Z_TERM_LEN(gh->name);
+                    wraplen += Z_TERM_LEN(gh->name) + 1;
                 if (gh->comment != Z_NULL)
-                    wraplen += Z_TERM_LEN(gh->comment);
+                    wraplen += Z_TERM_LEN(gh->comment) + 1;
                 if (gh->hcrc)
                     wraplen += 2;
             }
@@ -2175,7 +2159,7 @@ local block_state deflate_stored(deflate_state *s, int flush) {
          */
         if (used >= s->w_size) {    /* supplant the previous history */
             s->matches = 2;         /* clear hash */
-            Z_copy_in_window_supplant(s, in, s->w_size);
+            zmemcpy(s->window, Z_consumed_in(in, s->w_size), s->w_size);
             s->strstart = s->w_size;
             s->insert = s->strstart;
         }
@@ -2189,7 +2173,7 @@ local block_state deflate_stored(deflate_state *s, int flush) {
                 if (s->insert > s->strstart)
                     s->insert = s->strstart;
             }
-            Z_copy_in_window(s, in, used, used);
+            zmemcpy(s->window + s->strstart, Z_consumed_in(in, used), used);
             s->strstart += used;
             s->insert += MIN(used, s->w_size - s->insert);
         }
