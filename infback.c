@@ -48,15 +48,21 @@ int ZEXPORT inflateBackInit_(z_streamp strm, int windowBits,
 #else
         strm->zfree = zcfree;
 #endif
-    state = (struct inflate_state FAR *)ZALLOC(strm, 1,
-                                               sizeof(struct inflate_state));
+    state = Z_alloc_inflate_state(strm);
     if (state == Z_NULL) return Z_MEM_ERROR;
     Tracev((stderr, "inflate: allocated\n"));
-    strm->state = (struct internal_state FAR *)state;
+    strm->state = Z_internal_state_of(state);
     state->dmax = 32768U;
     state->wbits = (uInt)windowBits;
-    state->wsize = 1U << windowBits;
-    state->window = window;
+    {
+        /* Safe C: the window is the caller's buffer (checked non-null above);
+           give it the wsize bytes inflateBack writes into it. The count is a
+           local: the count-group rule forbids reading state->wsize after it
+           was just assigned. */
+        unsigned wsize_new = 1U << windowBits;
+        _Set(state->window, state->wsize, Z_BYTES(window, wsize_new),
+             wsize_new);
+    }
     state->wnext = 0;
     state->whave = 0;
     state->sane = 1;
@@ -68,9 +74,9 @@ int ZEXPORT inflateBackInit_(z_streamp strm, int windowBits,
 /* Load returned state from inflate_fast() */
 #define LOAD() \
     do { \
-        put = strm->next_out; \
+        put = Z_OUT(strm); \
         left = strm->avail_out; \
-        next = strm->next_in; \
+        next = Z_IN(strm); \
         have = strm->avail_in; \
         hold = state->hold; \
         bits = state->bits; \
@@ -96,10 +102,16 @@ int ZEXPORT inflateBackInit_(z_streamp strm, int windowBits,
 
 /* Assure that some input is available.  If input is requested, but denied,
    then return a Z_BUF_ERROR from inflateBack(). */
+/* Safe C: the input callback provides a buffer by writing a pointer into the
+   holder's buf field (a borrow); next is the bounded view of it, with the
+   length the callback returned. */
+#ifdef __SAFE_C__
 #define PULL() \
     do { \
         if (have == 0) { \
-            have = in(in_desc, &next); \
+            in_holder z_h; \
+            have = in(in_desc, &z_h); \
+            next = Z_CBYTES(z_h.buf, have); \
             if (have == 0) { \
                 next = Z_NULL; \
                 ret = Z_BUF_ERROR; \
@@ -107,6 +119,21 @@ int ZEXPORT inflateBackInit_(z_streamp strm, int windowBits,
             } \
         } \
     } while (0)
+#else
+#define PULL() \
+    do { \
+        if (have == 0) { \
+            unsigned char FAR *z_p; \
+            have = in(in_desc, &z_p); \
+            next = Z_CBYTES(z_p, have); \
+            if (have == 0) { \
+                next = Z_NULL; \
+                ret = Z_BUF_ERROR; \
+                goto inf_leave; \
+            } \
+        } \
+    } while (0)
+#endif
 
 /* Get a byte of input into the bit accumulator, or return from inflateBack()
    with an error if there is no input available. */
@@ -114,6 +141,8 @@ int ZEXPORT inflateBackInit_(z_streamp strm, int windowBits,
     do { \
         PULL(); \
         have--; \
+        /* Safe C: next is non-null after PULL (it returned have > 0). */ \
+        if (next == Z_NULL) { ret = Z_BUF_ERROR; goto inf_leave; } \
         hold += (unsigned long)(*next++) << bits; \
         bits += 8; \
     } while (0)
@@ -191,13 +220,15 @@ int ZEXPORT inflateBackInit_(z_streamp strm, int windowBits,
 int ZEXPORT inflateBack(z_streamp strm, in_func in, void FAR *in_desc,
                         out_func out, void FAR *out_desc) {
     struct inflate_state FAR *state;
-    z_const unsigned char FAR *next;    /* next input */
-    unsigned char FAR *put;     /* next output */
+    /* Safe C: next and put are bounded views (next of the input the callback
+       provides, put of the window); from points into the window or output. */
+    z_const Bytef *Z_NULLABLE next;  /* next input */
+    Bytef *Z_NULLABLE put;     /* next output */
     unsigned have, left;        /* available input and output */
     unsigned long hold;         /* bit buffer */
     unsigned bits;              /* bits in bit buffer */
     unsigned copy;              /* number of stored or match bytes to copy */
-    unsigned char FAR *from;    /* where to copy match bytes from */
+    const Bytef *Z_NULLABLE from;    /* where to copy match bytes from */
     code here;                  /* current decoding table entry */
     code last;                  /* parent table entry */
     unsigned len;               /* length to copy for repeats, bits to drop */
@@ -208,18 +239,25 @@ int ZEXPORT inflateBack(z_streamp strm, in_func in, void FAR *in_desc,
     /* Check that the strm exists and that the state was initialized */
     if (strm == Z_NULL || strm->state == Z_NULL)
         return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
 
     /* Reset the state */
     strm->msg = Z_NULL;
     state->mode = TYPE;
     state->last = 0;
     state->whave = 0;
-    next = strm->next_in;
-    have = next != Z_NULL ? strm->avail_in : 0;
+    /* Safe C: next and put are bounded views; the window is non-null
+       (inflateBackInit checked it). */
+    next = Z_CBYTES(Z_READ_IN(strm), strm->avail_in);
+    have = strm->avail_in;
     hold = 0;
     bits = 0;
     put = state->window;
+    if (put == Z_NULL) return Z_STREAM_ERROR;
+    /* Safe C: next is the input view; PULL provides it (and checks it) before
+       any read. The check here makes the non-null visible for the loop. */
+    if (next == Z_NULL) next = Z_CBYTES(Z_NULL, 0);
     left = state->wsize;
 
     /* Inflate until end of block marked as last */
@@ -280,11 +318,17 @@ int ZEXPORT inflateBack(z_streamp strm, in_func in, void FAR *in_desc,
                 ROOM();
                 if (copy > have) copy = have;
                 if (copy > left) copy = left;
+                /* Safe C: next and put are bounded views (the input the
+                   callback provides, the window); the copy is checked. */
+                if (next == Z_NULL || put == Z_NULL) {
+                    ret = Z_BUF_ERROR;
+                    goto inf_leave;
+                }
                 zmemcpy(put, next, copy);
-                have -= copy;
                 next += copy;
-                left -= copy;
                 put += copy;
+                have -= copy;
+                left -= copy;
                 state->length -= copy;
             }
             Tracev((stderr, "inflate:       stored end\n"));
@@ -320,10 +364,18 @@ int ZEXPORT inflateBack(z_streamp strm, in_func in, void FAR *in_desc,
             while (state->have < 19)
                 state->lens[order[state->have++]] = 0;
             state->next = state->codes;
-            state->lencode = (code const FAR *)(state->next);
+            /* Safe C: the table starts at codes[] (the state's own array);
+               the field is counted by ENOUGH, a constant. */
+            state->lencode = state->codes;
             state->lenbits = 7;
-            ret = inflate_table(CODES, state->lens, 19, &(state->next),
-                                &(state->lenbits), state->work);
+            /* Safe C: inflate_table advances the table pointer; passed through
+               a local and written back with its bounds. */
+            {
+                code *__single z_next = state->next;
+                ret = inflate_table(CODES, state->lens, 19, &z_next,
+                                    &(state->lenbits), state->work);
+                state->next = z_next;
+            }
             if (ret) {
                 strm->msg = (z_const char *)"invalid code lengths set";
                 state->mode = BAD;
@@ -395,19 +447,38 @@ int ZEXPORT inflateBack(z_streamp strm, in_func in, void FAR *in_desc,
 
             /* build code tables */
             state->next = state->codes;
-            state->lencode = (code const FAR *)(state->next);
+            /* Safe C: the table starts at codes[] (the state's own array);
+               the field is counted by ENOUGH, a constant. */
+            state->lencode = state->codes;
             state->lenbits = LENBITS;
-            ret = inflate_table(LENS, state->lens, state->nlen, &(state->next),
-                                &(state->lenbits), state->work);
+            /* Safe C: inflate_table advances the table pointer; passed through
+               a local and written back with its bounds. */
+            {
+                code *__single z_next = state->next;
+                ret = inflate_table(LENS, state->lens, state->nlen, &z_next,
+                                    &(state->lenbits), state->work);
+                state->next = z_next;
+            }
             if (ret) {
                 strm->msg = (z_const char *)"invalid literal/lengths set";
                 state->mode = BAD;
                 break;
             }
-            state->distcode = (code const FAR *)(state->next);
+            /* Safe C: the distance table starts at the current next (past the
+               length table); the forge gives it the ENOUGH-cell view the
+               field's count promises (the checker cannot verify the
+               assignment of an uncounted owned pointer to a counted field). */
+            __unsafe {
+                state->distcode = Z_FORGE_VIEW(code const FAR *,
+                    state->next, ENOUGH);
+            }
             state->distbits = DISTBITS;
-            ret = inflate_table(DISTS, state->lens + state->nlen, state->ndist,
-                            &(state->next), &(state->distbits), state->work);
+            {
+                code *__single z_next = state->next;
+                ret = inflate_table(DISTS, state->lens + state->nlen, state->ndist,
+                                &z_next, &(state->distbits), state->work);
+                state->next = z_next;
+            }
             if (ret) {
                 strm->msg = (z_const char *)"invalid distances set";
                 state->mode = BAD;
@@ -451,6 +522,9 @@ int ZEXPORT inflateBack(z_streamp strm, in_func in, void FAR *in_desc,
                         "inflate:         literal '%c'\n" :
                         "inflate:         literal 0x%02x\n", here.val));
                 ROOM();
+                /* Safe C: ROOM may reset put to the (nullable) window; the
+                   check makes the non-null state visible for the write below. */
+                if (put == Z_NULL) { ret = Z_BUF_ERROR; goto inf_leave; }
                 *put++ = (unsigned char)(state->length);
                 left--;
                 state->mode = LEN;
@@ -522,6 +596,9 @@ int ZEXPORT inflateBack(z_streamp strm, in_func in, void FAR *in_desc,
             /* copy match from window to output */
             do {
                 ROOM();
+                /* Safe C: ROOM may reset put to the (nullable) window; the
+                   check makes the non-null state visible for the copies below. */
+                if (put == Z_NULL) { ret = Z_BUF_ERROR; goto inf_leave; }
                 copy = state->wsize - state->offset;
                 if (copy < left) {
                     from = put + copy;
@@ -531,6 +608,7 @@ int ZEXPORT inflateBack(z_streamp strm, in_func in, void FAR *in_desc,
                     from = put - state->offset;
                     copy = left;
                 }
+                if (from == Z_NULL) { ret = Z_BUF_ERROR; goto inf_leave; }
                 if (copy > state->length) copy = state->length;
                 state->length -= copy;
                 left -= copy;

@@ -115,10 +115,26 @@ local int base_dist[D_CODES];
 #endif /* defined(GEN_TREES_H) || !defined(STDC) */
 
 struct static_tree_desc_s {
-    const ct_data *static_tree;  /* static tree or NULL */
-    const intf *extra_bits;      /* extra bits for each code or NULL */
+    /* Safe C (see PORT.md): the static tree and the extra-bits table are
+       Z_STATIC borrows of the global static tables. They carry no
+       __counted_by because the ownership checker cannot check two counted
+       pointers in one static initializer (a ClangIR limitation); the reads
+       in gen_bitlen/build_tree forge bounded views instead, using the
+       elems, extra_n and tree_n fields below. static_tree is null for the
+       bit-length tree, which is never read.
+
+       The three counts match upstream's semantics: elems is the maximum
+       number of elements in the (dynamic) tree -- L_CODES, D_CODES or
+       BL_CODES -- exactly the value upstream's build_tree reads from
+       stat_desc->elems; extra_n is the number of entries in the extra-bits
+       table; tree_n is the number of entries in the static tree (0 when it
+       is null). */
+    const ct_data *Z_NULLABLE Z_STATIC static_tree;  /* static tree or NULL */
+    const intf *Z_NULLABLE Z_STATIC extra_bits;      /* extra bits for each code or NULL */
     int     extra_base;          /* base index for extra_bits */
     int     elems;               /* max number of elements in the tree */
+    int     extra_n;             /* entries in the extra-bits table */
+    int     tree_n;              /* entries in the static tree (0 when null) */
     int     max_length;          /* max bit length for the codes */
 };
 
@@ -129,13 +145,35 @@ struct static_tree_desc_s {
 #endif
 
 local TCONST static_tree_desc static_l_desc =
-{static_ltree, extra_lbits, LITERALS+1, L_CODES, MAX_BITS};
+{static_ltree, extra_lbits, LITERALS+1, L_CODES, LENGTH_CODES, L_CODES+2, MAX_BITS};
 
 local TCONST static_tree_desc static_d_desc =
-{static_dtree, extra_dbits, 0,          D_CODES, MAX_BITS};
+{static_dtree, extra_dbits, 0,          D_CODES, D_CODES,      D_CODES,   MAX_BITS};
 
 local TCONST static_tree_desc static_bl_desc =
-{(const ct_data *)0, extra_blbits, 0,   BL_CODES, MAX_BL_BITS};
+{(const ct_data *)0, extra_blbits, 0,   BL_CODES, BL_CODES,    0,         MAX_BL_BITS};
+
+/* Safe C: forge a bounded view of a static or dynamic ct_data table. These
+   are function-level __unsafe because the forge is a pointer conversion the
+   checker has no rule for; the result keeps the bounds of its count, so the
+   reads and writes through the view stay checked. Trusted: the caller
+   passes one of the state's own tree arrays (or a global static table) and
+   its element count. A null pointer forges null. */
+__unsafe __attribute__((unused)) static ct_data *Z_COUNTED_BY(n)
+Z_dyn_tree_view(ct_data *_Nullable p, z_size_t Z_COUNT_PARAM n) {
+    if (p == Z_NULL) return Z_NULL;
+    return Z_FORGE_VIEW(ct_data *, p, n);
+}
+__unsafe __attribute__((unused)) static const ct_data *Z_COUNTED_BY(n)
+Z_static_tree_view(const ct_data *_Nullable p, z_size_t Z_COUNT_PARAM n) {
+    if (p == Z_NULL) return Z_NULL;
+    return Z_FORGE_VIEW(const ct_data *, p, n);
+}
+__attribute__((unused)) static const intf *_Nullable Z_COUNTED_BY(n)
+Z_extra_bits_view(const intf *_Nullable p, z_size_t Z_COUNT_PARAM n) {
+    if (p == Z_NULL) return Z_NULL;
+    __unsafe { return Z_FORGE_VIEW(const intf *, p, n); }
+}
 
 /* ===========================================================================
  * Output a short LSB first on the stream.
@@ -200,7 +238,7 @@ local void bi_windup(deflate_state *s) {
  * OUT assertion: the field code is set for all tree elements of non
  *     zero code length.
  */
-local void gen_codes(ct_data *tree, int max_code, ushf *bl_count) {
+local void gen_codes(ct_data *Z_COUNTED_BY(max_code + 1) tree, int max_code, ushf *Z_COUNTED_BY(MAX_BITS) bl_count) {
     ush next_code[MAX_BITS+1]; /* next code value for each bit length */
     unsigned code = 0;         /* running code value */
     int bits;                  /* bit index */
@@ -457,14 +495,10 @@ local void init_block(deflate_state *s) {
 void ZLIB_INTERNAL _tr_init(deflate_state *s) {
     tr_static_init();
 
-    s->l_desc.dyn_tree = s->dyn_ltree;
-    s->l_desc.stat_desc = &static_l_desc;
-
-    s->d_desc.dyn_tree = s->dyn_dtree;
-    s->d_desc.stat_desc = &static_d_desc;
-
-    s->bl_desc.dyn_tree = s->bl_tree;
-    s->bl_desc.stat_desc = &static_bl_desc;
+    /* Safe C: attach each tree desc's static desc. */
+    Z_TREE_DESC_INIT(&s->l_desc, &static_l_desc);
+    Z_TREE_DESC_INIT(&s->d_desc, &static_d_desc);
+    Z_TREE_DESC_INIT(&s->bl_desc, &static_bl_desc);
 
     s->bi_buf = 0;
     s->bi_valid = 0;
@@ -486,11 +520,11 @@ void ZLIB_INTERNAL _tr_init(deflate_state *s) {
  * Remove the smallest element from the heap and recreate the heap with
  * one less element. Updates heap and heap_len.
  */
-#define pqremove(s, tree, top) \
+#define pqremove(s, tree, tcnt, top) \
 {\
     top = s->heap[SMALLEST]; \
     s->heap[SMALLEST] = s->heap[s->heap_len--]; \
-    pqdownheap(s, tree, SMALLEST); \
+    pqdownheap(s, tree, tcnt, SMALLEST); \
 }
 
 /* ===========================================================================
@@ -507,7 +541,7 @@ void ZLIB_INTERNAL _tr_init(deflate_state *s) {
  * when the heap property is re-established (each father smaller than its
  * two sons).
  */
-local void pqdownheap(deflate_state *s, ct_data *tree, int k) {
+local void pqdownheap(deflate_state *s, ct_data *Z_COUNTED_BY(tcnt) tree, int Z_COUNT_PARAM tcnt, int k) {
     int v = s->heap[k];
     int j = k << 1;  /* left son of k */
     while (j <= s->heap_len) {
@@ -538,19 +572,25 @@ local void pqdownheap(deflate_state *s, ct_data *tree, int k) {
  *     The length opt_len is updated; static_len is also updated if stree is
  *     not null.
  */
-local void gen_bitlen(deflate_state *s, tree_desc *desc) {
-    ct_data *tree        = desc->dyn_tree;
-    int max_code         = desc->max_code;
-    const ct_data *stree = desc->stat_desc->static_tree;
-    const intf *extra    = desc->stat_desc->extra_bits;
-    int base             = desc->stat_desc->extra_base;
-    int max_length       = desc->stat_desc->max_length;
+local void gen_bitlen(deflate_state *s, ct_data *Z_COUNTED_BY(cap) tree,
+                      int Z_COUNT_PARAM cap, int max_code,
+                      const static_tree_desc *sd) {
     int h;              /* heap index */
     int n, m;           /* iterate over the tree elements */
     int bits;           /* bit length */
     int xbits;          /* extra bits */
     ush f;              /* frequency */
     int overflow = 0;   /* number of elements with bit length too large */
+    /* Safe C: the view helpers are __unsafe themselves; sd is always a
+       global static desc (non-null), as upstream assumes. */
+    const ct_data *stree;
+    const intf *extra;
+    int base, max_length;
+
+    stree = Z_static_tree_view(sd->static_tree, (z_size_t)sd->tree_n);
+    extra = Z_extra_bits_view(sd->extra_bits, (z_size_t)sd->extra_n);
+    base = sd->extra_base;
+    max_length = sd->max_length;
 
     for (bits = 0; bits <= MAX_BITS; bits++) s->bl_count[bits] = 0;
 
@@ -570,7 +610,9 @@ local void gen_bitlen(deflate_state *s, tree_desc *desc) {
 
         s->bl_count[bits]++;
         xbits = 0;
-        if (n >= base) xbits = extra[n - base];
+        /* Safe C: extra is null only for the bit-length tree, whose codes are
+           all below base, so this read is not reached with a null extra. */
+        if (n >= base) { if (extra == NULL) return; xbits = extra[n - base]; }
         f = tree[n].Freq;
         s->opt_len += (ulg)f * (unsigned)(bits + xbits);
         if (stree) s->static_len += (ulg)f * (unsigned)(stree[n].Len + xbits);
@@ -625,13 +667,18 @@ local void gen_bitlen(deflate_state *s, tree_desc *desc) {
  *     and corresponding code. The length opt_len is updated; static_len is
  *     also updated if stree is not null. The field max_code is set.
  */
-local void build_tree(deflate_state *s, tree_desc *desc) {
-    ct_data *tree         = desc->dyn_tree;
-    const ct_data *stree  = desc->stat_desc->static_tree;
-    int elems             = desc->stat_desc->elems;
+local int build_tree(deflate_state *s, ct_data *Z_COUNTED_BY(cap) tree,
+                     int Z_COUNT_PARAM cap, const static_tree_desc *sd) {
+    int elems;          /* max number of elements in the tree */
+    /* Safe C: the static tree is forged into a bounded view. sd is always a
+       global static desc (non-null), as upstream assumes. */
+    const ct_data *stree;
     int n, m;          /* iterate over heap elements */
     int max_code = -1; /* largest code with non zero frequency */
     int node;          /* new node being created */
+
+    elems = sd->elems;
+    stree = Z_static_tree_view(sd->static_tree, (z_size_t)sd->tree_n);
 
     /* Construct the initial heap, with least frequent element in
      * heap[SMALLEST]. The sons of heap[n] are heap[2*n] and heap[2*n + 1].
@@ -660,19 +707,20 @@ local void build_tree(deflate_state *s, tree_desc *desc) {
         s->opt_len--; if (stree) s->static_len -= stree[node].Len;
         /* node is 0 or 1 so it does not have extra bits */
     }
-    desc->max_code = max_code;
+    /* Safe C: max_code is returned to the caller instead of being stored in
+       the desc (the desc is a stack copy at the call site). */
 
     /* The elements heap[heap_len/2 + 1 .. heap_len] are leaves of the tree,
      * establish sub-heaps of increasing lengths:
      */
-    for (n = s->heap_len/2; n >= 1; n--) pqdownheap(s, tree, n);
+    for (n = s->heap_len/2; n >= 1; n--) pqdownheap(s, tree, cap, n);
 
     /* Construct the Huffman tree by repeatedly combining the least two
      * frequent nodes.
      */
     node = elems;              /* next internal node of the tree */
     do {
-        pqremove(s, tree, n);  /* n = node of least frequency */
+        pqremove(s, tree, cap, n);  /* n = node of least frequency */
         m = s->heap[SMALLEST]; /* m = node of next least frequency */
 
         s->heap[--(s->heap_max)] = n; /* keep the nodes sorted by frequency */
@@ -691,7 +739,7 @@ local void build_tree(deflate_state *s, tree_desc *desc) {
 #endif
         /* and insert the new node in the heap */
         s->heap[SMALLEST] = node++;
-        pqdownheap(s, tree, SMALLEST);
+        pqdownheap(s, tree, cap, SMALLEST);
 
     } while (s->heap_len >= 2);
 
@@ -700,17 +748,21 @@ local void build_tree(deflate_state *s, tree_desc *desc) {
     /* At this point, the fields freq and dad are set. We can now
      * generate the bit lengths.
      */
-    gen_bitlen(s, (tree_desc *)desc);
+    gen_bitlen(s, tree, cap, max_code, sd);
 
     /* The field len is now set, we can generate the bit codes */
-    gen_codes ((ct_data *)tree, max_code, s->bl_count);
+    /* Safe C: gen_codes writes tree[0..max_code]; re-forge the view with
+       that exact count. */
+    gen_codes(Z_dyn_tree_view(tree, (z_size_t)max_code + 1), max_code, s->bl_count);
+
+    return max_code;
 }
 
 /* ===========================================================================
  * Scan a literal or distance tree to determine the frequencies of the codes
  * in the bit length tree.
  */
-local void scan_tree(deflate_state *s, ct_data *tree, int max_code) {
+local void scan_tree(deflate_state *s, const ct_data *Z_COUNTED_BY(tcnt) tree, int Z_COUNT_PARAM tcnt, int max_code) {
     int n;                     /* iterates over all tree elements */
     int prevlen = -1;          /* last emitted length */
     int curlen;                /* length of current code */
@@ -720,7 +772,10 @@ local void scan_tree(deflate_state *s, ct_data *tree, int max_code) {
     int min_count = 4;         /* min repeat count */
 
     if (nextlen == 0) max_count = 138, min_count = 3;
-    tree[max_code + 1].Len = (ush)0xffff; /* guard */
+    /* Safe C: the run-termination guard tree[max_code + 1].Len = 0xffff is
+       written by the caller (build_bl_tree) before this call, so the tree
+       parameter can stay const; this function and send_tree both only read
+       it, and nothing else reads or writes that slot in between. */
 
     for (n = 0; n <= max_code; n++) {
         curlen = nextlen; nextlen = tree[n + 1].Len;
@@ -751,7 +806,7 @@ local void scan_tree(deflate_state *s, ct_data *tree, int max_code) {
  * Send a literal or distance tree in compressed form, using the codes in
  * bl_tree.
  */
-local void send_tree(deflate_state *s, ct_data *tree, int max_code) {
+local void send_tree(deflate_state *s, const ct_data *Z_COUNTED_BY(tcnt) tree, int Z_COUNT_PARAM tcnt, int max_code) {
     int n;                     /* iterates over all tree elements */
     int prevlen = -1;          /* last emitted length */
     int curlen;                /* length of current code */
@@ -802,11 +857,38 @@ local int build_bl_tree(deflate_state *s) {
     int max_blindex;  /* index of last bit length code of non zero freq */
 
     /* Determine the bit length frequencies for literal and distance trees */
-    scan_tree(s, (ct_data *)s->dyn_ltree, s->l_desc.max_code);
-    scan_tree(s, (ct_data *)s->dyn_dtree, s->d_desc.max_code);
+    /* Safe C: scan_tree takes the state and the tree, and both reach the
+       same owner (the state), which the checker cannot prove harmless; the
+       tree is copied to the stack so the two arguments have different
+       owners. The run-termination guard (tree[max_code+1].Len = 0xffff,
+       which upstream's scan_tree wrote) is written into the real tree here,
+       before the copy, so scan_tree reads it from the copy and send_tree
+       (later, from send_all_trees) reads it from the real tree. */
+    {
+        ct_data ltree_copy[HEAP_SIZE];
+        ct_data dtree_copy[2*D_CODES+1];
+        s->dyn_ltree[s->l_desc.max_code + 1].Len = (ush)0xffff;
+        s->dyn_dtree[s->d_desc.max_code + 1].Len = (ush)0xffff;
+        zmemcpy(ltree_copy, s->dyn_ltree, sizeof(ltree_copy));
+        zmemcpy(dtree_copy, s->dyn_dtree, sizeof(dtree_copy));
+        scan_tree(s, Z_dyn_tree_view(ltree_copy, HEAP_SIZE), HEAP_SIZE, s->l_desc.max_code);
+        scan_tree(s, Z_dyn_tree_view(dtree_copy, 2*D_CODES+1), 2*D_CODES+1, s->d_desc.max_code);
+    }
 
     /* Build the bit length tree: */
-    build_tree(s, (tree_desc *)(&(s->bl_desc)));
+    /* Safe C: build_tree takes the state and the tree, and both would reach
+       the same owner (the state); the bit-length tree is copied to the stack
+       so the two arguments have different owners. The built tree is copied
+       back into s->bl_tree (the max_blindex loop below reads it). The
+       returned max_code is dropped: nothing reads bl_desc.max_code. */
+    {
+        ct_data bl_tree_copy[2*BL_CODES+1];
+        ct_data *bl_view;
+        zmemcpy(bl_tree_copy, s->bl_tree, sizeof(bl_tree_copy));
+        bl_view = Z_dyn_tree_view(bl_tree_copy, 2*BL_CODES+1);
+        build_tree(s, bl_view, 2*BL_CODES+1, &static_bl_desc);
+        zmemcpy(s->bl_tree, bl_tree_copy, sizeof(bl_tree_copy));
+    }
     /* opt_len now includes the length of the tree representations, except the
      * lengths of the bit lengths codes and the 5 + 5 + 4 bits for the counts.
      */
@@ -848,24 +930,54 @@ local void send_all_trees(deflate_state *s, int lcodes, int dcodes,
     }
     Tracev((stderr, "\nbl tree: sent %lu", s->bits_sent));
 
-    send_tree(s, (ct_data *)s->dyn_ltree, lcodes - 1);  /* literal tree */
-    Tracev((stderr, "\nlit tree: sent %lu", s->bits_sent));
-
-    send_tree(s, (ct_data *)s->dyn_dtree, dcodes - 1);  /* distance tree */
-    Tracev((stderr, "\ndist tree: sent %lu", s->bits_sent));
+    /* Safe C: send_tree takes the state and the tree, and both reach the
+       same owner (the state); the tree is copied to the stack so the two
+       arguments have different owners (see build_bl_tree). The copies
+       include the run-termination guard that build_bl_tree wrote. */
+    {
+        ct_data ltree_copy[HEAP_SIZE];
+        ct_data dtree_copy[2*D_CODES+1];
+        zmemcpy(ltree_copy, s->dyn_ltree, sizeof(ltree_copy));
+        zmemcpy(dtree_copy, s->dyn_dtree, sizeof(dtree_copy));
+        send_tree(s, Z_dyn_tree_view(ltree_copy, HEAP_SIZE), HEAP_SIZE, lcodes - 1);  /* literal tree */
+        Tracev((stderr, "\nlit tree: sent %lu", s->bits_sent));
+        send_tree(s, Z_dyn_tree_view(dtree_copy, 2*D_CODES+1), 2*D_CODES+1, dcodes - 1);  /* distance tree */
+        Tracev((stderr, "\ndist tree: sent %lu", s->bits_sent));
+    }
 }
 
 /* ===========================================================================
  * Send a stored block
  */
-void ZLIB_INTERNAL _tr_stored_block(deflate_state *s, charf *buf,
+
+/* Safe C: copy a stored block's bytes into the state's pending buffer at the
+   current pending offset. Trusted: the caller (FLUSH_BLOCK in deflate.c)
+   passes a source of at least stored_len bytes -- it copies the window
+   source to a stack buffer first -- and pending_buf has room for the block
+   (the caller grows it before calling). */
+__attribute__((unused)) static void
+Z_copy_stored(deflate_state *s, const Bytef *src, ulg n) {
+    /* Safe C: src is a plain parameter (the caller's stored-block source);
+       give it the n bytes that are copied. Trusted: the caller passes a
+       source of at least n bytes, and pending_buf has room. */
+    __unsafe {
+        const Bytef *srcv = __unsafe_forge_bidi_indexable(const Bytef *, src, n);
+        zmemcpy(s->pending_buf + s->pending, srcv, n);
+    }
+}
+
+void ZLIB_INTERNAL _tr_stored_block(deflate_state *s, const Bytef *Z_NULLABLE buf,
                                     ulg stored_len, int last) {
     send_bits(s, (STORED_BLOCK<<1) + last, 3);  /* send block type */
     bi_windup(s);        /* align on byte boundary */
     put_short(s, (ush)stored_len);
     put_short(s, (ush)~stored_len);
-    if (stored_len)
-        zmemcpy(s->pending_buf + s->pending, (Bytef *)buf, stored_len);
+    if (stored_len) {
+        /* Safe C: the stored block is copied from buf (stored_len bytes) into
+         * pending_buf through the helper above. */
+        if (buf == Z_NULL) return;
+        Z_copy_stored(s, buf, stored_len);
+    }
     s->pending += stored_len;
 #ifdef ZLIB_DEBUG
     s->compressed_len = (s->compressed_len + 3 + 7) & (ulg)~7L;
@@ -898,8 +1010,8 @@ void ZLIB_INTERNAL _tr_align(deflate_state *s) {
 /* ===========================================================================
  * Send the block data compressed using the given Huffman trees
  */
-local void compress_block(deflate_state *s, const ct_data *ltree,
-                          const ct_data *dtree) {
+local void compress_block(deflate_state *s, const ct_data *Z_COUNTED_BY(lcnt) ltree, int Z_COUNT_PARAM lcnt,
+                          const ct_data *Z_COUNTED_BY(dcnt) dtree, int Z_COUNT_PARAM dcnt) {
     unsigned dist;      /* distance of matched string */
     int lc;             /* match length or unmatched char (if dist == 0) */
     unsigned sx = 0;    /* running index in symbol buffers */
@@ -995,7 +1107,18 @@ local int detect_data_type(deflate_state *s) {
  * Determine the best encoding for the current block: dynamic trees, static
  * trees or store, and write out the encoded block.
  */
-void ZLIB_INTERNAL _tr_flush_block(deflate_state *s, charf *buf,
+/* Safe C: detect the data type of the block and record it in the stream.
+   Function-level __unsafe: s->strm is an unchecked back pointer, and the
+   checker rejects writing through it even inside an __unsafe block (and a
+   Z_of_strm borrow of it does not survive the detect_data_type(s) call).
+   Trusted: the stream owns the state, so s->strm is the stream that called us. */
+__unsafe __attribute__((unused)) static void
+Z_detect_data_type(deflate_state *s) {
+    if (s->strm->data_type == Z_UNKNOWN)
+        s->strm->data_type = detect_data_type(s);
+}
+
+void ZLIB_INTERNAL _tr_flush_block(deflate_state *s, const Bytef *Z_NULLABLE buf,
                                    ulg stored_len, int last) {
     ulg opt_lenb, static_lenb; /* opt_len and static_len in bytes */
     int max_blindex = 0;  /* index of last bit length code of non zero freq */
@@ -1004,15 +1127,35 @@ void ZLIB_INTERNAL _tr_flush_block(deflate_state *s, charf *buf,
     if (s->level > 0) {
 
         /* Check if the file is binary or text */
-        if (s->strm->data_type == Z_UNKNOWN)
-            s->strm->data_type = detect_data_type(s);
+        /* Safe C: s->strm is an unchecked back pointer; the read-modify-write
+           of data_type happens in this helper. */
+        Z_detect_data_type(s);
 
         /* Construct the literal and distance trees */
-        build_tree(s, (tree_desc *)(&(s->l_desc)));
+        /* Safe C: build_tree takes the state and the tree, and both would
+           reach the same owner (the state); the tree is copied to the stack
+           so the two arguments have different owners. The built tree is
+           copied back (later passes read the state's tree), and the returned
+           max_code is stored in the desc. */
+        {
+            ct_data ltree_copy[HEAP_SIZE];
+            ct_data *ltree_view;
+            zmemcpy(ltree_copy, s->dyn_ltree, sizeof(ltree_copy));
+            ltree_view = Z_dyn_tree_view(ltree_copy, HEAP_SIZE);
+            s->l_desc.max_code = build_tree(s, ltree_view, HEAP_SIZE, &static_l_desc);
+            zmemcpy(s->dyn_ltree, ltree_copy, sizeof(ltree_copy));
+        }
         Tracev((stderr, "\nlit data: dyn %lu, stat %lu", s->opt_len,
                 s->static_len));
 
-        build_tree(s, (tree_desc *)(&(s->d_desc)));
+        {
+            ct_data dtree_copy[2*D_CODES+1];
+            ct_data *dtree_view;
+            zmemcpy(dtree_copy, s->dyn_dtree, sizeof(dtree_copy));
+            dtree_view = Z_dyn_tree_view(dtree_copy, 2*D_CODES+1);
+            s->d_desc.max_code = build_tree(s, dtree_view, 2*D_CODES+1, &static_d_desc);
+            zmemcpy(s->dyn_dtree, dtree_copy, sizeof(dtree_copy));
+        }
         Tracev((stderr, "\ndist data: dyn %lu, stat %lu", s->opt_len,
                 s->static_len));
         /* At this point, opt_len and static_len are the total bit lengths of
@@ -1038,14 +1181,14 @@ void ZLIB_INTERNAL _tr_flush_block(deflate_state *s, charf *buf,
             opt_lenb = static_lenb;
 
     } else {
-        Assert(buf != (char*)0, "lost buf");
+        Assert(buf != Z_NULL, "lost buf");
         opt_lenb = static_lenb = stored_len + 5; /* force a stored block */
     }
 
 #ifdef FORCE_STORED
-    if (buf != (char*)0) { /* force stored block */
+    if (buf != Z_NULL) { /* force stored block */
 #else
-    if (stored_len + 4 <= opt_lenb && buf != (char*)0) {
+    if (stored_len + 4 <= opt_lenb && buf != Z_NULL) {
                        /* 4: two words for the lengths */
 #endif
         /* The test buf != NULL is only necessary if LIT_BUFSIZE > WSIZE.
@@ -1058,8 +1201,9 @@ void ZLIB_INTERNAL _tr_flush_block(deflate_state *s, charf *buf,
 
     } else if (static_lenb == opt_lenb) {
         send_bits(s, (STATIC_TREES<<1) + last, 3);
-        compress_block(s, (const ct_data *)static_ltree,
-                       (const ct_data *)static_dtree);
+        /* Safe C: bounded views of the static tables. */
+        compress_block(s, Z_static_tree_view(static_ltree, L_CODES+2), L_CODES+2,
+                       Z_static_tree_view(static_dtree, D_CODES), D_CODES);
 #ifdef ZLIB_DEBUG
         s->compressed_len += 3 + s->static_len;
 #endif
@@ -1067,8 +1211,21 @@ void ZLIB_INTERNAL _tr_flush_block(deflate_state *s, charf *buf,
         send_bits(s, (DYN_TREES<<1) + last, 3);
         send_all_trees(s, s->l_desc.max_code + 1, s->d_desc.max_code + 1,
                        max_blindex + 1);
-        compress_block(s, (const ct_data *)s->dyn_ltree,
-                       (const ct_data *)s->dyn_dtree);
+        /* Safe C: compress_block takes the state and the trees, and all would
+           reach the same owner (the state); the trees are copied to the
+           stack so the arguments have different owners. compress_block only
+           reads the trees. */
+        {
+            ct_data ltree_copy[HEAP_SIZE];
+            ct_data dtree_copy[2*D_CODES+1];
+            ct_data *ltree_view;
+            ct_data *dtree_view;
+            zmemcpy(ltree_copy, s->dyn_ltree, sizeof(ltree_copy));
+            zmemcpy(dtree_copy, s->dyn_dtree, sizeof(dtree_copy));
+            ltree_view = Z_dyn_tree_view(ltree_copy, HEAP_SIZE);
+            dtree_view = Z_dyn_tree_view(dtree_copy, 2*D_CODES+1);
+            compress_block(s, ltree_view, HEAP_SIZE, dtree_view, 2*D_CODES+1);
+        }
 #ifdef ZLIB_DEBUG
         s->compressed_len += 3 + s->opt_len;
 #endif

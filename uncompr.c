@@ -26,15 +26,15 @@
 
      The _z versions of the functions take size_t length arguments.
 */
-int ZEXPORT uncompress2_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
+int ZEXPORT uncompress2_z(Bytef *Z_NULLABLE dest, z_size_t *destLen, const Bytef *Z_NULLABLE source,
                           z_size_t *sourceLen) {
     z_stream stream;
     int err;
     const uInt max = (uInt)-1;
     z_size_t len, left;
 
-    if (sourceLen == Z_NULL || (*sourceLen > 0 && source == Z_NULL) ||
-        destLen == Z_NULL || (*destLen > 0 && dest == Z_NULL))
+    if ((*sourceLen > 0 && source == Z_NULL) ||
+        (*destLen > 0 && dest == Z_NULL))
         return Z_STREAM_ERROR;
 
     len = *sourceLen;
@@ -80,7 +80,7 @@ int ZEXPORT uncompress2_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
            err == Z_BUF_ERROR && len == 0 ? Z_DATA_ERROR :
            err;
 }
-int ZEXPORT uncompress2(Bytef *dest, uLongf *destLen, const Bytef *source,
+int ZEXPORT uncompress2(Bytef *Z_NULLABLE dest, uLongf *destLen, const Bytef *Z_NULLABLE source,
                         uLong *sourceLen) {
     int ret;
     z_size_t got = *destLen, used = *sourceLen;
@@ -89,12 +89,12 @@ int ZEXPORT uncompress2(Bytef *dest, uLongf *destLen, const Bytef *source,
     *destLen = (uLong)got;
     return ret;
 }
-int ZEXPORT uncompress_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
+int ZEXPORT uncompress_z(Bytef *Z_NULLABLE dest, z_size_t *destLen, const Bytef *Z_NULLABLE source,
                          z_size_t sourceLen) {
     z_size_t used = sourceLen;
     return uncompress2_z(dest, destLen, source, &used);
 }
-int ZEXPORT uncompress(Bytef *dest, uLongf *destLen, const Bytef *source,
+int ZEXPORT uncompress(Bytef *Z_NULLABLE dest, uLongf *destLen, const Bytef *Z_NULLABLE source,
                        uLong sourceLen) {
     uLong used = sourceLen;
     return uncompress2(dest, destLen, source, &used);

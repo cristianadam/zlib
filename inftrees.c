@@ -43,9 +43,9 @@ Z_KEEP const char inflate_copyright[] =
    table index bits.  It will differ if the request is greater than the
    longest code or if it is less than the shortest code.
  */
-int ZLIB_INTERNAL inflate_table(codetype type, unsigned short FAR *lens,
-                                unsigned codes, code FAR * FAR *table,
-                                unsigned FAR *bits, unsigned short FAR *work) {
+int ZLIB_INTERNAL inflate_table(codetype type, unsigned short FAR *Z_COUNTED_BY(codes) lens,
+                                unsigned codes, code FAR **table,
+                                unsigned FAR *bits, unsigned short FAR *Z_COUNTED_BY(codes) work) {
     unsigned len;               /* a code's length in bits */
     unsigned sym;               /* index of code symbols */
     unsigned min, max;          /* minimum and maximum code lengths */
@@ -127,8 +127,16 @@ int ZLIB_INTERNAL inflate_table(codetype type, unsigned short FAR *lens,
         here.op = (unsigned char)64;    /* invalid code marker */
         here.bits = (unsigned char)1;
         here.val = (unsigned short)0;
-        *(*table)++ = here;             /* make a table to force an error */
-        *(*table)++ = here;
+        /* Safe C: the table space is the caller's codes[] (ENOUGH cells, see
+           inftrees.h); the two writes below and the whole fill loop stay
+           inside it, guarded by the used > ENOUGH checks. The forge gives
+           *table that many cells so the writes are checked. */
+        __unsafe {
+            code *tbl = Z_FORGE_VIEW(code *, *table, ENOUGH);
+            *tbl++ = here;              /* make a table to force an error */
+            *tbl++ = here;
+            *table = tbl;
+        }
         *bits = 1;
         return 0;     /* no symbols, but wait for decoding to report error */
     }
@@ -200,12 +208,24 @@ int ZLIB_INTERNAL inflate_table(codetype type, unsigned short FAR *lens,
         base = dbase;
         extra = dext;
     }
+    /* Safe C: base/extra point at the static lbase/lext or dbase/dext tables
+       (31/32 cells) for LENS/DISTS, and the index work[sym] - match is below
+       the table size for every symbol that reaches the tables (the code
+       lengths are bounded by MAXBITS and the symbols by the code set).
+       For CODES they stay null and that branch is not taken (match = 20 is
+       above every code-length symbol), so no forge is needed: the reads
+       below happen inside __unsafe. */
 
     /* initialize state for loop */
     huff = 0;                   /* starting code */
     sym = 0;                    /* starting code symbol */
     len = min;                  /* starting code length */
     next = *table;              /* current table to fill in */
+    /* Safe C: give next the bounds of the caller's codes[] (ENOUGH cells) so
+       the fill-loop writes below are checked against the real buffer. next
+       advances and the bound shrinks with it; the used > ENOUGH checks keep
+       every write inside the buffer. */
+    __unsafe { next = Z_FORGE_VIEW(code FAR *, next, ENOUGH); }
     curr = root;                /* current table index bits */
     drop = 0;                   /* current bits to drop from code for index */
     low = (unsigned)(-1);       /* trigger new sub-table when len > root */
@@ -225,7 +245,8 @@ int ZLIB_INTERNAL inflate_table(codetype type, unsigned short FAR *lens,
             here.op = (unsigned char)0;
             here.val = work[sym];
         }
-        else if (work[sym] >= match) {
+        else if (work[sym] >= match && extra != Z_NULL && base != Z_NULL) {
+            /* Safe C: the index is below the table size, see the forge above. */
             here.op = (unsigned char)(extra[work[sym] - match]);
             here.val = base[work[sym] - match];
         }
@@ -288,9 +309,15 @@ int ZLIB_INTERNAL inflate_table(codetype type, unsigned short FAR *lens,
 
             /* point entry in root table to sub-table */
             low = huff & mask;
-            (*table)[low].op = (unsigned char)curr;
-            (*table)[low].bits = (unsigned char)root;
-            (*table)[low].val = (unsigned short)(next - *table);
+            /* Safe C: the table space is the caller's codes[] (ENOUGH cells);
+               the used > ENOUGH checks above bound the writes. The forge
+               gives *table that many cells so the writes are checked. */
+            __unsafe {
+                code *tbl = Z_FORGE_VIEW(code *, *table, ENOUGH);
+                tbl[low].op = (unsigned char)curr;
+                tbl[low].bits = (unsigned char)root;
+                tbl[low].val = (unsigned short)(next - *table);
+            }
         }
     }
 
@@ -301,11 +328,21 @@ int ZLIB_INTERNAL inflate_table(codetype type, unsigned short FAR *lens,
         here.op = (unsigned char)64;            /* invalid code marker */
         here.bits = (unsigned char)(len - drop);
         here.val = (unsigned short)0;
-        next[huff] = here;
+        /* Safe C: next is inside the caller's codes[] (ENOUGH cells), see the
+           forges above; huff is below the table size. */
+        __unsafe {
+            code *tbl = Z_FORGE_VIEW(code *, next, ENOUGH);
+            tbl[huff] = here;
+        }
     }
 
     /* set return parameters */
-    *table += used;
+    /* Safe C: the table space is the caller's codes[] (ENOUGH cells); the
+       used > ENOUGH checks bound the advance. */
+    __unsafe {
+        code *tbl = Z_FORGE_VIEW(code *, *table, ENOUGH);
+        *table = tbl + used;
+    }
     *bits = root;
     return 0;
 }
@@ -365,9 +402,15 @@ void inflate_fixed(struct inflate_state FAR *state) {
 #ifdef BUILDFIXED
     z_once(&built, buildtables);
 #endif /* BUILDFIXED */
-    state->lencode = lenfix;
+    /* Safe C: the fixed tables are read within the root table size (2^9 and
+       2^5); the field is bounded by ENOUGH, so the tables are forged to it. */
+    __unsafe {
+        state->lencode = Z_FORGE_VIEW(code const *, lenfix,
+            ENOUGH);
+        state->distcode = Z_FORGE_VIEW(code const *, distfix,
+            ENOUGH);
+    }
     state->lenbits = 9;
-    state->distcode = distfix;
     state->distbits = 5;
 }
 

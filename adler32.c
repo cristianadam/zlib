@@ -7,6 +7,13 @@
 
 #include "zutil.h"
 
+/* Safe C: the vector paths (NEON, SSSE3, RVV) read memory through unchecked
+   compiler builtins, which Safe C refuses. The portable C path below computes
+   the same checksum. See PORT.md. */
+#ifdef __SAFE_C__
+#  define Z_NO_ADLER32_SIMD
+#endif
+
 #define BASE 65521U     /* largest prime smaller than 65536 */
 #define NMAX 5552
 /* NMAX is the largest n such that 255n(n+1)/2 + (n+1)(BASE-1) <= 2^32-1 */
@@ -813,13 +820,19 @@ local int adler32_simd_have(void) {
 #endif
 
 /* ========================================================================= */
-uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+uLong ZEXPORT adler32_z(uLong adler, const Bytef *Z_NULLABLE Z_COUNTED_BY(len) buf,
+                        z_size_t len) {
     unsigned long sum2;
     unsigned n;
 
     /* split Adler-32 into component sums */
     sum2 = (adler >> 16) & 0xffff;
     adler &= 0xffff;
+
+    /* initial Adler-32 value. Safe C: checked before the len == 1 read below,
+       which upstream would crash on with a null buf anyway. */
+    if (buf == Z_NULL)
+        return 1L;
 
     /* in case user likes doing a byte at a time, keep it fast */
     if (len == 1) {
@@ -835,15 +848,12 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
         return adler | (sum2 << 16);
     }
 
-    /* initial Adler-32 value (deferred check for len == 1 speed) */
-    if (buf == Z_NULL)
-        return 1L;
-
     /* in case short lengths are provided, keep it somewhat fast */
     if (len < 16) {
-        while (len--) {
-            adler += *buf++;
+        while (len) {
+            adler += *buf;
             sum2 += adler;
+            _Set(buf, len, buf + 1, len - 1);
         }
         if (adler >= BASE)
             adler -= BASE;
@@ -862,13 +872,14 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
     }
 #endif
 
-    /* do length NMAX blocks -- requires just one modulo operation */
+    /* do length NMAX blocks -- requires just one modulo operation. Safe C:
+       the pointer and its count move together, _Set, 16 bytes at a time; a
+       block moves len by NMAX in all, as before. */
     while (len >= NMAX) {
-        len -= NMAX;
         n = NMAX / 16;          /* NMAX is divisible by 16 */
         do {
             DO16(buf);          /* 16 sums unrolled */
-            buf += 16;
+            _Set(buf, len, buf + 16, len - 16);
         } while (--n);
         MOD(adler);
         MOD(sum2);
@@ -877,13 +888,13 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
     /* do remaining bytes (less than NMAX, still just one modulo) */
     if (len) {                  /* avoid modulos if none remaining */
         while (len >= 16) {
-            len -= 16;
             DO16(buf);
-            buf += 16;
+            _Set(buf, len, buf + 16, len - 16);
         }
-        while (len--) {
-            adler += *buf++;
+        while (len) {
+            adler += *buf;
             sum2 += adler;
+            _Set(buf, len, buf + 1, len - 1);
         }
         MOD(adler);
         MOD(sum2);
@@ -894,7 +905,8 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
 }
 
 /* ========================================================================= */
-uLong ZEXPORT adler32(uLong adler, const Bytef *buf, uInt len) {
+uLong ZEXPORT adler32(uLong adler, const Bytef *Z_NULLABLE Z_COUNTED_BY(len) buf,
+                      uInt len) {
     return adler32_z(adler, buf, len);
 }
 

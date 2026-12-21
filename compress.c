@@ -21,7 +21,7 @@
 
      The _z versions of the functions take size_t length arguments.
 */
-int ZEXPORT compress2_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
+int ZEXPORT compress2_z(Bytef *Z_NULLABLE dest, z_size_t *destLen, const Bytef *Z_NULLABLE source,
                         z_size_t sourceLen, int level) {
     z_stream stream;
     int err;
@@ -29,7 +29,7 @@ int ZEXPORT compress2_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
     z_size_t left;
 
     if ((sourceLen > 0 && source == Z_NULL) ||
-        destLen == Z_NULL || (*destLen > 0 && dest == Z_NULL))
+        (*destLen > 0 && dest == Z_NULL))
         return Z_STREAM_ERROR;
 
     left = *destLen;
@@ -60,11 +60,11 @@ int ZEXPORT compress2_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
         err = deflate(&stream, sourceLen ? Z_NO_FLUSH : Z_FINISH);
     } while (err == Z_OK);
 
-    *destLen = (z_size_t)(stream.next_out - dest);
+    *destLen = dest == Z_NULL ? 0 : (z_size_t)(stream.next_out - dest);
     deflateEnd(&stream);
     return err == Z_STREAM_END ? Z_OK : err;
 }
-int ZEXPORT compress2(Bytef *dest, uLongf *destLen, const Bytef *source,
+int ZEXPORT compress2(Bytef *Z_NULLABLE dest, uLongf *destLen, const Bytef *Z_NULLABLE source,
                       uLong sourceLen, int level) {
     int ret;
     z_size_t got = *destLen;
@@ -74,12 +74,12 @@ int ZEXPORT compress2(Bytef *dest, uLongf *destLen, const Bytef *source,
 }
 /* ===========================================================================
  */
-int ZEXPORT compress_z(Bytef *dest, z_size_t *destLen, const Bytef *source,
+int ZEXPORT compress_z(Bytef *Z_NULLABLE dest, z_size_t *destLen, const Bytef *Z_NULLABLE source,
                        z_size_t sourceLen) {
     return compress2_z(dest, destLen, source, sourceLen,
                        Z_DEFAULT_COMPRESSION);
 }
-int ZEXPORT compress(Bytef *dest, uLongf *destLen, const Bytef *source,
+int ZEXPORT compress(Bytef *Z_NULLABLE dest, uLongf *destLen, const Bytef *Z_NULLABLE source,
                      uLong sourceLen) {
     return compress2(dest, destLen, source, sourceLen, Z_DEFAULT_COMPRESSION);
 }

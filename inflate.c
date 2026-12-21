@@ -90,7 +90,7 @@ local int inflateStateCheck(z_streamp strm) {
     if (strm == Z_NULL ||
         strm->zalloc == (alloc_func)0 || strm->zfree == (free_func)0)
         return 1;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
     if (state == Z_NULL || state->strm != strm ||
         state->mode < HEAD || state->mode > SYNC)
         return 1;
@@ -101,7 +101,8 @@ int ZEXPORT inflateResetKeep(z_streamp strm) {
     struct inflate_state FAR *state;
 
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     strm->total_in = strm->total_out = state->total = 0;
     strm->msg = Z_NULL;
     strm->data_type = 0;
@@ -115,7 +116,9 @@ int ZEXPORT inflateResetKeep(z_streamp strm) {
     state->head = Z_NULL;
     state->hold = 0;
     state->bits = 0;
-    state->lencode = state->distcode = state->next = state->codes;
+    state->next = state->codes;
+    state->lencode = (const code FAR *)(state->codes);
+    state->distcode = (const code FAR *)(state->codes);
     state->sane = 1;
     state->back = -1;
     Tracev((stderr, "inflate: reset\n"));
@@ -126,16 +129,19 @@ int ZEXPORT inflateReset(z_streamp strm) {
     struct inflate_state FAR *state;
 
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     if (state->wbits != state->reqbits) {
         if (state->window != Z_NULL) {
             ZFREE(strm, state->window);
             state->window = Z_NULL;
+            state->wsize = state->wsize;  /* Safe C: window count */
         }
         state->wbits = state->reqbits;
     }
     state->wrap = state->reqwrap;
     state->wsize = 0;
+    state->window = state->window;  /* Safe C: wsize bounds window */
     state->whave = 0;
     state->wnext = 0;
     return inflateResetKeep(strm);
@@ -147,7 +153,8 @@ int ZEXPORT inflateReset2(z_streamp strm, int windowBits) {
 
     /* get the state */
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
 
     /* extract wrap request from windowBits parameter */
     if (windowBits < 0) {
@@ -170,6 +177,7 @@ int ZEXPORT inflateReset2(z_streamp strm, int windowBits) {
     if (state->window != Z_NULL && state->wbits != (unsigned)windowBits) {
         ZFREE(strm, state->window);
         state->window = Z_NULL;
+        state->wsize = state->wsize;  /* Safe C: window count */
     }
 
     /* update state and reset the rest of it */
@@ -202,18 +210,18 @@ int ZEXPORT inflateInit2_(z_streamp strm, int windowBits,
 #else
         strm->zfree = zcfree;
 #endif
-    state = (struct inflate_state FAR *)
-            ZALLOC(strm, 1, sizeof(struct inflate_state));
+    state = Z_alloc_inflate_state(strm);
     if (state == Z_NULL) return Z_MEM_ERROR;
     zmemzero(state, sizeof(struct inflate_state));
     Tracev((stderr, "inflate: allocated\n"));
-    strm->state = (struct internal_state FAR *)state;
+    strm->state = Z_internal_state_of(state);
     state->strm = strm;
     state->window = Z_NULL;
+    state->wsize = state->wsize;  /* Safe C: window count */
     state->mode = HEAD;     /* to pass state test in inflateReset2() */
     ret = inflateReset2(strm, windowBits);
     if (ret != Z_OK) {
-        ZFREE(strm, state);
+        ZFREE(strm, Z_voidptr_inflate_state(state));
         strm->state = Z_NULL;
     }
     return ret;
@@ -230,7 +238,8 @@ int ZEXPORT inflatePrime(z_streamp strm, int bits, int value) {
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
     if (bits == 0)
         return Z_OK;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     if (bits < 0) {
         state->hold = 0;
         state->bits = 0;
@@ -257,47 +266,69 @@ int ZEXPORT inflatePrime(z_streamp strm, int bits, int value) {
    output will fall in the output data, making match copies simpler and faster.
    The advantage may be dependent on the size of the processor's data caches.
  */
-local int updatewindow(z_streamp strm, const Bytef *end, unsigned copy) {
+local int updatewindow(z_streamp strm, const Bytef *Z_NULLABLE end, unsigned copy) {
     struct inflate_state FAR *state;
     unsigned dist;
 
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return 1;  /* Safe C: state checked */
 
     /* if it hasn't been done already, allocate space for the window */
     if (state->window == Z_NULL) {
-        state->window = (unsigned char FAR *)
-                        ZALLOC(strm, 1U << state->wbits,
-                               sizeof(unsigned char));
-        if (state->window == Z_NULL) return 1;
+        unsigned char *_Nullable win;
+        unsigned wbits = state->wbits;
+        win = Z_ALLOC_BYTES(strm, 1U << wbits, sizeof(unsigned char));
+        if (win == Z_NULL) return 1;
+        _Set(state->window, state->wsize, win, 1U << wbits);
     }
 
     /* if window not in use yet, initialize */
     if (state->wsize == 0) {
         state->wsize = 1U << state->wbits;
+        state->window = state->window;  /* Safe C: window count */
         state->wnext = 0;
         state->whave = 0;
     }
 
-    /* copy state->wsize or less output bytes into the circular window */
-    if (copy >= state->wsize) {
-        zmemcpy(state->window, end - state->wsize, state->wsize);
-        state->wnext = 0;
-        state->whave = state->wsize;
-    }
-    else {
-        dist = state->wsize - state->wnext;
-        if (dist > copy) dist = copy;
-        zmemcpy(state->window + state->wnext, end - copy, dist);
-        copy -= dist;
-        if (copy) {
-            zmemcpy(state->window, end - copy, copy);
-            state->wnext = copy;
-            state->whave = state->wsize;
-        }
-        else {
-            state->wnext += dist;
-            if (state->wnext == state->wsize) state->wnext = 0;
-            if (state->whave < state->wsize) state->whave += dist;
+    /* Safe C: the window is wsize bytes; end is the output cursor and the
+       bytes read below are the last wsize bytes ending at it (or, when fewer
+       were written, the last copy bytes). Forge the view of the wsize bytes
+       ending at the cursor: every read in the branches below lands inside it.
+       The copy >= wsize branch had at least wsize bytes written this call, so
+       end - wsize is inside the output; the other branches read at most
+       copy < wsize bytes ending at the cursor. */
+    {
+        unsigned char *_Nullable win = state->window;
+        if (win == Z_NULL || end == Z_NULL) return 1;
+        __unsafe {
+            /* Two-step forge: arithmetic on the plain `end` is rejected, so
+               anchor a view at it first, then forge the view of the wsize
+               bytes ending at the cursor. Every read below lands in it. */
+            const Bytef *a0 = __unsafe_forge_bidi_indexable(const Bytef *, end,
+                (z_size_t)state->wsize + copy);
+            const Bytef *e = __unsafe_forge_bidi_indexable(const Bytef *,
+                a0 - state->wsize, state->wsize);
+            if (copy >= state->wsize) {
+                zmemcpy(win, e, state->wsize);
+                state->wnext = 0;
+                state->whave = state->wsize;
+            }
+            else {
+                dist = state->wsize - state->wnext;
+                if (dist > copy) dist = copy;
+                zmemcpy(win + state->wnext, e + state->wsize - copy, dist);
+                copy -= dist;
+                if (copy) {
+                    zmemcpy(win, e + state->wsize - copy, copy);
+                    state->wnext = copy;
+                    state->whave = state->wsize;
+                }
+                else {
+                    state->wnext += dist;
+                    if (state->wnext == state->wsize) state->wnext = 0;
+                    if (state->whave < state->wsize) state->whave += dist;
+                }
+            }
         }
     }
     return 0;
@@ -333,11 +364,15 @@ local int updatewindow(z_streamp strm, const Bytef *end, unsigned copy) {
 #endif
 
 /* Load registers with state in inflate() for speed */
+/* Safe C: next and put are bounded views of the stream's input and output,
+   given the bounds of avail_in / avail_out (Z_IN / Z_OUT in zutil.h). The
+   entry point has checked that next_out is not null and next_in is null only
+   with avail_in 0. */
 #define LOAD() \
     do { \
-        put = strm->next_out; \
+        put = Z_OUT(strm); \
         left = strm->avail_out; \
-        next = strm->next_in; \
+        next = Z_IN(strm); \
         have = strm->avail_in; \
         hold = state->hold; \
         bits = state->bits; \
@@ -481,14 +516,16 @@ local int updatewindow(z_streamp strm, const Bytef *end, unsigned copy) {
 
 int ZEXPORT inflate(z_streamp strm, int flush) {
     struct inflate_state FAR *state;
-    z_const unsigned char FAR *next;    /* next input */
-    unsigned char FAR *put;     /* next output */
+    /* Safe C: next and put are bounded views of the stream's input and output
+       (Z_IN / Z_OUT), checked against avail_in / avail_out. */
+    z_const Bytef *Z_NULLABLE next;  /* next input */
+    Bytef *Z_NULLABLE put;     /* next output */
     unsigned have, left;        /* available input and output */
     unsigned long hold;         /* bit buffer */
     unsigned bits;              /* bits in bit buffer */
     unsigned in, out;           /* save starting available input and output */
     unsigned copy;              /* number of stored or match bytes to copy */
-    unsigned char FAR *from;    /* where to copy match bytes from */
+    const Bytef *Z_NULLABLE from;    /* where to copy match bytes from */
     code here;                  /* current decoding table entry */
     code last;                  /* parent table entry */
     unsigned len;               /* length to copy for repeats, bits to drop */
@@ -503,9 +540,17 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
         (strm->next_in == Z_NULL && strm->avail_in != 0))
         return Z_STREAM_ERROR;
 
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     if (state->mode == TYPE) state->mode = TYPEDO;      /* skip check */
     LOAD();
+    /* Safe C: next and put are bounded views; the entry point checked that
+       next_out is not null and next_in is null only with avail_in 0. The
+       null checks make that visible so the reads through next and put are
+       checked. (Each is checked on its own: a check on one does not narrow
+       the other.) */
+    if (put == Z_NULL) return Z_STREAM_ERROR;
+    if (next == Z_NULL) return Z_STREAM_ERROR;
     in = have;
     out = left;
     ret = Z_OK;
@@ -604,14 +649,18 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
             if (state->flags & 0x0400) {
                 NEEDBITS(16);
                 state->length = (unsigned)(hold);
-                if (state->head != Z_NULL)
+                if (state->head != Z_NULL) {
                     state->head->extra_len = (unsigned)hold;
+                    state->head->extra = state->head->extra;  /* Safe C: extra_len bounds extra */
+                }
                 if ((state->flags & 0x0200) && (state->wrap & 4))
                     CRC2(state->check, hold);
                 INITBITS();
             }
-            else if (state->head != Z_NULL)
+            else if (state->head != Z_NULL) {
                 state->head->extra = Z_NULL;
+                state->head->extra_len = state->head->extra_len;  /* Safe C: extra bounds extra_len */
+            }
             state->mode = EXTRA;
                 /* fallthrough */
         case EXTRA:
@@ -647,7 +696,9 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
                     if (state->head != Z_NULL &&
                             state->head->name != Z_NULL &&
                             state->length < state->head->name_max)
-                        state->head->name[state->length++] = (Bytef)len;
+                        Z_head_put_byte(state->head->name,
+                                        state->head->name_max,
+                                        &state->length, (Bytef)len);
                 } while (len && copy < have);
                 if ((state->flags & 0x0200) && (state->wrap & 4))
                     state->check = crc32(state->check, next, copy);
@@ -655,8 +706,10 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
                 next += copy;
                 if (len) goto inf_leave;
             }
-            else if (state->head != Z_NULL)
+            else if (state->head != Z_NULL) {
                 state->head->name = Z_NULL;
+                state->head->name_max = state->head->name_max;  /* Safe C: name bounds name_max */
+            }
             state->length = 0;
             state->mode = COMMENT;
                 /* fallthrough */
@@ -669,7 +722,9 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
                     if (state->head != Z_NULL &&
                             state->head->comment != Z_NULL &&
                             state->length < state->head->comm_max)
-                        state->head->comment[state->length++] = (Bytef)len;
+                        Z_head_put_byte(state->head->comment,
+                                        state->head->comm_max,
+                                        &state->length, (Bytef)len);
                 } while (len && copy < have);
                 if ((state->flags & 0x0200) && (state->wrap & 4))
                     state->check = crc32(state->check, next, copy);
@@ -677,8 +732,10 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
                 next += copy;
                 if (len) goto inf_leave;
             }
-            else if (state->head != Z_NULL)
+            else if (state->head != Z_NULL) {
                 state->head->comment = Z_NULL;
+                state->head->comm_max = state->head->comm_max;  /* Safe C: comment bounds comm_max */
+            }
             state->mode = HCRC;
                 /* fallthrough */
         case HCRC:
@@ -817,10 +874,20 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
             while (state->have < 19)
                 state->lens[order[state->have++]] = 0;
             state->next = state->codes;
-            state->lencode = state->distcode = (const code FAR *)(state->next);
+            /* Safe C: the tables start at codes[] (the state's own array);
+               the fields are counted by ENOUGH, a constant, so the assignment
+               needs no forge. */
+            state->lencode = state->codes;
+            state->distcode = state->codes;
             state->lenbits = 7;
-            ret = inflate_table(CODES, state->lens, 19, &(state->next),
-                                &(state->lenbits), state->work);
+            /* Safe C: inflate_table advances the table pointer; it is passed
+               through a local and written back with its bounds. */
+            {
+                code *__single z_next = state->next;
+                ret = inflate_table(CODES, state->lens, 19, &z_next,
+                                    &(state->lenbits), state->work);
+                state->next = z_next;
+            }
             if (ret) {
                 strm->msg = (z_const char *)"invalid code lengths set";
                 state->mode = BAD;
@@ -893,19 +960,38 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
 
             /* build code tables */
             state->next = state->codes;
-            state->lencode = (const code FAR *)(state->next);
+            /* Safe C: the table starts at codes[] (the state's own array);
+               the field is counted by ENOUGH, a constant. */
+            state->lencode = state->codes;
             state->lenbits = LENBITS;
-            ret = inflate_table(LENS, state->lens, state->nlen, &(state->next),
-                                &(state->lenbits), state->work);
+            /* Safe C: inflate_table advances the table pointer; it is passed
+               through a local and written back with its bounds. */
+            {
+                code *__single z_next = state->next;
+                ret = inflate_table(LENS, state->lens, state->nlen, &z_next,
+                                    &(state->lenbits), state->work);
+                state->next = z_next;
+            }
             if (ret) {
                 strm->msg = (z_const char *)"invalid literal/lengths set";
                 state->mode = BAD;
                 break;
             }
-            state->distcode = (const code FAR *)(state->next);
+            /* Safe C: the distance table starts at the current next (past the
+               length table); the forge gives it the ENOUGH-cell view the
+               field's count promises (the checker cannot verify the
+               assignment of an uncounted owned pointer to a counted field). */
+            __unsafe {
+                state->distcode = Z_FORGE_VIEW(const code FAR *,
+                    state->next, ENOUGH);
+            }
             state->distbits = DISTBITS;
-            ret = inflate_table(DISTS, state->lens + state->nlen, state->ndist,
-                            &(state->next), &(state->distbits), state->work);
+            {
+                code *__single z_next = state->next;
+                ret = inflate_table(DISTS, state->lens + state->nlen, state->ndist,
+                                &z_next, &(state->distbits), state->work);
+                state->next = z_next;
+            }
             if (ret) {
                 strm->msg = (z_const char *)"invalid distances set";
                 state->mode = BAD;
@@ -923,6 +1009,10 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
                 RESTORE();
                 inflate_fast(strm, out);
                 LOAD();
+                /* Safe C: re-load the bounded views after inflate_fast; the
+                   null checks make them visible for the reads below. */
+                if (put == Z_NULL) goto inf_leave;
+                if (next == Z_NULL) goto inf_leave;
                 if (state->mode == TYPE)
                     state->back = -1;
                 break;
@@ -1050,6 +1140,8 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
                     break;
 #endif
                 }
+                /* Safe C: the window is non-null when copying from it. */
+                if (state->window == Z_NULL) { state->mode = BAD; break; }
                 if (copy > state->wnext) {
                     copy -= state->wnext;
                     from = state->window + (state->wsize - copy);
@@ -1065,9 +1157,16 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
             if (copy > left) copy = left;
             left -= copy;
             state->length -= copy;
-            do {
-                *put++ = *from++;
-            } while (--copy);
+            /* Safe C: from points back into the window or the earlier output,
+               a computed pointer the checker cannot bound; forge its copy-byte
+               view so the match reads are checked. put has copy bytes (copy
+               <= left, kept in sync with the output view). */
+            __unsafe {
+                from = Z_FORGE_VIEW(const Bytef *, from, copy);
+                do {
+                    *put++ = *from++;
+                } while (--copy);
+            }
             if (state->length == 0) state->mode = LEN;
             break;
         case LIT:
@@ -1082,9 +1181,15 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
                 out -= left;
                 strm->total_out += out;
                 state->total += out;
-                if ((state->wrap & 4) && out)
-                    strm->adler = state->check =
-                        UPDATE_CHECK(state->check, put - out, out);
+                if ((state->wrap & 4) && out) {
+                    /* Safe C: put - out is the start of the produced output;
+                       forge its out-byte view so the check reads it bounded
+                       (the advanced put's own count no longer covers it). */
+                    __unsafe {
+                        strm->adler = state->check = UPDATE_CHECK(state->check,
+                            Z_FORGE_VIEW(Bytef *, put - out, out), out);
+                    }
+                }
                 out = left;
                 if ((state->wrap & 4) && (
 #ifdef GUNZIP
@@ -1139,18 +1244,36 @@ int ZEXPORT inflate(z_streamp strm, int flush) {
     RESTORE();
     if (state->wsize || (out != strm->avail_out && state->mode < BAD &&
             (state->mode < CHECK || flush != Z_FINISH)))
-        if (updatewindow(strm, strm->next_out, out - strm->avail_out)) {
-            state->mode = MEM;
-            return Z_MEM_ERROR;
+        /* Safe C: pass the output cursor to updatewindow, which copies the
+           last (out - avail_out) bytes written before it into the window.
+           put carries the output view's bounds and sits at their end once the
+           buffer is full, so re-forge it as the bounds-less plain pointer the
+           upstream code passes. Trusted: put is the cursor within the caller's
+           output buffer, checked against avail_out on every write. */
+        {
+            const Bytef *uw_end;
+            __unsafe { uw_end = __unsafe_forge_single(const Bytef *_Nullable, put); }
+            if (updatewindow(strm, uw_end, out - strm->avail_out)) {
+                state->mode = MEM;
+                return Z_MEM_ERROR;
+            }
         }
     in -= strm->avail_in;
     out -= strm->avail_out;
     strm->total_in += in;
     strm->total_out += out;
     state->total += out;
-    if ((state->wrap & 4) && out)
-        strm->adler = state->check =
-            UPDATE_CHECK(state->check, strm->next_out - out, out);
+    if ((state->wrap & 4) && out) {
+        /* Safe C: next_out is the output base; the check value is over the
+           out bytes ending at it. */
+        Bytef *_Nullable no = Z_READ_OUT(strm);
+        if (no != Z_NULL) {
+            __unsafe {
+                strm->adler = state->check = UPDATE_CHECK(state->check,
+                    __unsafe_forge_bidi_indexable(Bytef *, no - out, out), out);
+            }
+        }
+    }
     strm->data_type = (int)state->bits + (state->last ? 64 : 0) +
                       (state->mode == TYPE ? 128 : 0) +
                       (state->mode == LEN_ || state->mode == COPY_ ? 256 : 0);
@@ -1163,9 +1286,10 @@ int ZEXPORT inflateEnd(z_streamp strm) {
     struct inflate_state FAR *state;
     if (inflateStateCheck(strm))
         return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     if (state->window != Z_NULL) ZFREE(strm, state->window);
-    ZFREE(strm, strm->state);
+    ZFREE(strm, Z_VOIDPTR(strm->state));
     strm->state = Z_NULL;
     Tracev((stderr, "inflate: end\n"));
     return Z_OK;
@@ -1177,21 +1301,28 @@ int ZEXPORT inflateGetDictionary(z_streamp strm, Bytef *dictionary,
 
     /* check state */
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
 
     /* copy dictionary */
-    if (state->whave && dictionary != Z_NULL) {
-        zmemcpy(dictionary, state->window + state->wnext,
-                state->whave - state->wnext);
-        zmemcpy(dictionary + state->whave - state->wnext,
-                state->window, state->wnext);
+    /* Safe C: the window is non-null when whave is (it holds the data); the
+       caller's dictionary holds whave bytes. The copies are checked. */
+    if (state->whave && dictionary != Z_NULL && state->window != Z_NULL) {
+        __unsafe {
+            Bytef *d = __unsafe_forge_bidi_indexable(Bytef *, dictionary,
+                state->whave);
+            zmemcpy(d, state->window + state->wnext,
+                    state->whave - state->wnext);
+            zmemcpy(d + state->whave - state->wnext,
+                    state->window, state->wnext);
+        }
     }
     if (dictLength != Z_NULL)
         *dictLength = state->whave;
     return Z_OK;
 }
 
-int ZEXPORT inflateSetDictionary(z_streamp strm, const Bytef *dictionary,
+int ZEXPORT inflateSetDictionary(z_streamp strm, const Bytef *Z_COUNTED_BY(dictLength) dictionary,
                                  uInt dictLength) {
     struct inflate_state FAR *state;
     unsigned long dictid;
@@ -1200,7 +1331,8 @@ int ZEXPORT inflateSetDictionary(z_streamp strm, const Bytef *dictionary,
     /* check state */
     if (inflateStateCheck(strm) || dictionary == Z_NULL)
         return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     if (state->wrap != 0 && state->mode != DICT)
         return Z_STREAM_ERROR;
 
@@ -1214,7 +1346,18 @@ int ZEXPORT inflateSetDictionary(z_streamp strm, const Bytef *dictionary,
 
     /* copy dictionary to window using updatewindow(), which will amend the
        existing dictionary if appropriate */
-    ret = updatewindow(strm, dictionary + dictLength, dictLength);
+    {
+        /* Safe C: pass the end of the dictionary as the bounds-less plain
+           pointer updatewindow expects; re-forge it so the one-past-the-end
+           value is not cast through a checked conversion. Trusted: the
+           dictionary holds dictLength bytes (the API's contract). */
+        const Bytef *uw_end;
+        __unsafe {
+            uw_end = __unsafe_forge_single(const Bytef *_Nullable,
+                                           dictionary + dictLength);
+        }
+        ret = updatewindow(strm, uw_end, dictLength);
+    }
     if (ret) {
         state->mode = MEM;
         return Z_MEM_ERROR;
@@ -1229,7 +1372,8 @@ int ZEXPORT inflateGetHeader(z_streamp strm, gz_headerp head) {
 
     /* check state */
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     if ((state->wrap & 2) == 0) return Z_STREAM_ERROR;
 
     /* save header structure */
@@ -1249,7 +1393,7 @@ int ZEXPORT inflateGetHeader(z_streamp strm, gz_headerp head) {
    called again with more data and the *have state.  *have is initialized to
    zero for the first call.
  */
-local unsigned syncsearch(unsigned FAR *have, const unsigned char FAR *buf,
+local unsigned syncsearch(unsigned FAR *have, const unsigned char FAR *Z_COUNTED_BY(len) buf,
                           unsigned len) {
     unsigned got;
     unsigned next;
@@ -1278,7 +1422,8 @@ int ZEXPORT inflateSync(z_streamp strm) {
 
     /* check parameters */
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     if (strm->avail_in == 0 && state->bits < 8) return Z_BUF_ERROR;
 
     /* if first time, start search in bit buffer */
@@ -1297,9 +1442,17 @@ int ZEXPORT inflateSync(z_streamp strm) {
     }
 
     /* search available input */
-    len = syncsearch(&(state->have), strm->next_in, strm->avail_in);
-    strm->avail_in -= len;
-    strm->next_in += len;
+    /* Safe C: next_in is a __unsafe_indexable cursor; read it via the helper. */
+    {
+        z_const Bytef *_Nullable ni = Z_READ_IN(strm);
+        /* Safe C: syncsearch reads avail_in bytes at next_in. */
+        len = syncsearch(&(state->have), Z_CBYTES(ni, strm->avail_in),
+                         strm->avail_in);
+        strm->avail_in -= len;
+        /* Safe C: next_in is a __unsafe_indexable cursor; advance the cursor
+           field directly (the ni != Z_NULL check above covers the null). */
+        if (ni != Z_NULL) strm->next_in = strm->next_in + len;
+    }
     strm->total_in += len;
 
     /* return no joy or set up to restart inflate() on a new block */
@@ -1318,6 +1471,7 @@ int ZEXPORT inflateSync(z_streamp strm) {
         if (state->window != Z_NULL) {
             ZFREE(strm, state->window);
             state->window = Z_NULL;
+            state->wsize = state->wsize;  /* Safe C: window count */
         }
         state->wbits = 15;
     }
@@ -1337,7 +1491,8 @@ int ZEXPORT inflateSyncPoint(z_streamp strm) {
     struct inflate_state FAR *state;
 
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     return state->mode == STORED && state->bits == 0;
 }
 
@@ -1353,11 +1508,11 @@ int ZEXPORT inflateCopy(z_streamp dest, z_streamp source) {
         dest->state = Z_NULL;
         return Z_STREAM_ERROR;
     }
-    state = (struct inflate_state FAR *)source->state;
+    state = Z_CAST_INFLATE_STATE(source->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
 
     /* allocate space */
-    copy = (struct inflate_state FAR *)
-           ZALLOC(source, 1, sizeof(struct inflate_state));
+    copy = Z_alloc_inflate_state(source);
     if (copy == Z_NULL) {
         dest->state = Z_NULL;
         return Z_MEM_ERROR;
@@ -1365,10 +1520,11 @@ int ZEXPORT inflateCopy(z_streamp dest, z_streamp source) {
     zmemzero(copy, sizeof(struct inflate_state));
     window = Z_NULL;
     if (state->window != Z_NULL) {
-        window = (unsigned char FAR *)
-                 ZALLOC(source, 1U << state->wbits, sizeof(unsigned char));
+        /* Safe C: the new window is wbits-bits sized, forged as such. */
+        window = Z_ALLOC_BYTES(source, 1U << state->wbits,
+                               sizeof(unsigned char));
         if (window == Z_NULL) {
-            ZFREE(source, copy);
+            ZFREE(source, Z_voidptr_inflate_state(copy));
             dest->state = Z_NULL;
             return Z_MEM_ERROR;
         }
@@ -1383,10 +1539,18 @@ int ZEXPORT inflateCopy(z_streamp dest, z_streamp source) {
         copy->distcode = copy->codes + (state->distcode - state->codes);
     }
     copy->next = copy->codes + (state->next - state->codes);
-    if (window != Z_NULL)
+    if (window != Z_NULL && state->window != Z_NULL) {
+        /* Safe C: state->window is owned and counted by wsize (whave <=
+           wsize), and the fresh destination is counted by its allocation;
+           the copy is checked. (The null check is an explicit gain over the
+           old __unsafe block, which hid the null-permissiveness.) */
         zmemcpy(window, state->window, state->whave);
-    copy->window = window;
-    dest->state = (struct internal_state FAR *)copy;
+    }
+    {
+        unsigned z_ws = window != Z_NULL ? (1U << state->wbits) : 0;
+        _Set(copy->window, copy->wsize, window, z_ws);
+    }
+    dest->state = Z_internal_state_of(copy);
     return Z_OK;
 }
 
@@ -1394,7 +1558,8 @@ int ZEXPORT inflateUndermine(z_streamp strm, int subvert) {
     struct inflate_state FAR *state;
 
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
 #ifdef INFLATE_ALLOW_INVALID_DISTANCE_TOOFAR_ARRR
     state->sane = !subvert;
     return Z_OK;
@@ -1409,7 +1574,8 @@ int ZEXPORT inflateValidate(z_streamp strm, int check) {
     struct inflate_state FAR *state;
 
     if (inflateStateCheck(strm)) return Z_STREAM_ERROR;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     if (check && state->wrap)
         state->wrap |= 4;
     else
@@ -1426,7 +1592,8 @@ long ZEXPORT inflateMark(z_streamp strm) {
 
     if (inflateStateCheck(strm))
         return -(1L << 16);
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     return (long)(((unsigned long)((long)state->back)) << 16) +
         (state->mode == COPY ? state->length :
             (state->mode == MATCH ? state->was - state->length : 0));
@@ -1435,6 +1602,7 @@ long ZEXPORT inflateMark(z_streamp strm) {
 unsigned long ZEXPORT inflateCodesUsed(z_streamp strm) {
     struct inflate_state FAR *state;
     if (inflateStateCheck(strm)) return (unsigned long)-1;
-    state = (struct inflate_state FAR *)strm->state;
+    state = Z_CAST_INFLATE_STATE(strm->state);
+    if (state == Z_NULL) return Z_STREAM_ERROR;  /* Safe C: state checked */
     return (unsigned long)(state->next - state->codes);
 }

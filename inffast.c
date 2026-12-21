@@ -74,88 +74,115 @@
    instruction) on big-endian. Either way, inlined with no function call and no
    if condition surviving. Z_INFLATE_BYTES is for testing only. */
 local Z_U8 load64(z_const unsigned char FAR *p) {
+    /* Safe C: p points at eight input bytes (the caller keeps in < last, with
+       five bytes to spare). The reads are checked against that. */
+    const unsigned char *__counted_by(8) q =
+        Z_CBYTES(p, 8);
 #ifndef Z_INFLATE_BYTES
     Z_U8 v = 1;
     if (*(unsigned char *)&v) {
-        zmemcpy(&v, p, 8);
+        zmemcpy(&v, q, 8);
         return v;
     }
 #  ifdef Z_BSWAP64
-    zmemcpy(&v, p, 8);
+    zmemcpy(&v, q, 8);
     return Z_BSWAP64(v);
 #  endif
 #endif
-    return (Z_U8)p[0] | ((Z_U8)p[1] << 8) | ((Z_U8)p[2] << 16) |
-           ((Z_U8)p[3] << 24) | ((Z_U8)p[4] << 32) | ((Z_U8)p[5] << 40) |
-           ((Z_U8)p[6] << 48) | ((Z_U8)p[7] << 56);
+    return (Z_U8)q[0] | ((Z_U8)q[1] << 8) | ((Z_U8)q[2] << 16) |
+           ((Z_U8)q[3] << 24) | ((Z_U8)q[4] << 32) | ((Z_U8)q[5] << 40) |
+           ((Z_U8)q[6] << 48) | ((Z_U8)q[7] << 56);
 }
 #endif
 
 /* Copy len >= 1 bytes from dist bytes back in the output to out, and return
    out + len. It may write up to fifteen bytes after out + len, so the caller
    must have that room. */
-local unsigned char FAR *copy_back(unsigned char FAR *out, unsigned dist,
-                                   unsigned len) {
-    unsigned char FAR *from = out - dist;
-    unsigned char FAR *stop = out + len;
+/* Safe C: copy_back returns nothing. A returned pointer would re-bind the
+   caller's out to a narrow (or empty) runtime view, and the loop keeps
+   writing past it under the output-space guards (end/end8); instead the
+   caller advances out itself with out += len, which keeps the original
+   output view's bounds. */
+local void
+copy_back(unsigned char *_Nullable out, unsigned dist, unsigned len) {
+    /* Safe C: out points into the output with room for len bytes plus the
+       fifteen the copies may write past; from is dist bytes back. The whole
+       copy is done under __unsafe with the buffers forged to their lengths,
+       since the overlapping copies read and write within [out - dist,
+       out + len + 15). */
+    unsigned char *stop;
+    __unsafe {
+        unsigned char *o = __unsafe_forge_bidi_indexable(unsigned char *, out,
+            (z_size_t)len + 16);
+        unsigned char *from;
+        unsigned char *stp;
+        unsigned char *oo;
+        oo = out;
+        from = __unsafe_forge_bidi_indexable(unsigned char *,
+            oo - dist, (z_size_t)dist + len + 16);
+        stp = o + len;
 
-    if (dist >= 16) {                   /* sixteen at a time, no overlap */
-        do {
-            zmemcpy(out, from, 16);
-            out += 16;
-            from += 16;
-        } while (out < stop);
-        return stop;
-    }
-    if (dist >= 8) {                    /* eight at a time, no overlap */
-        do {
-            zmemcpy(out, from, 8);
-            out += 8;
-            from += 8;
-        } while (out < stop);
-        return stop;
-    }
-    if (dist == 1) {                    /* a run of one byte, eight at once */
+        if (dist >= 16) {               /* sixteen at a time, no overlap */
+            do {
+                zmemcpy(o, from, 16);
+                o += 16;
+                from += 16;
+            } while (o < stp);
+            stop = stp;
+        }
+        else if (dist >= 8) {           /* eight at a time, no overlap */
+            do {
+                zmemcpy(o, from, 8);
+                o += 8;
+                from += 8;
+            } while (o < stp);
+            stop = stp;
+        }
+        else if (dist == 1) {           /* a run of one byte, eight at once */
 #ifdef Z_U8
-        Z_U8 run = *from;
-        run |= run << 8;
-        run |= run << 16;
-        run |= run << 32;
-        do {
-            zmemcpy(out, &run, 8);
-            out += 8;
-        } while (out < stop);
+            Z_U8 run = *from;
+            run |= run << 8;
+            run |= run << 16;
+            run |= run << 32;
+            do {
+                zmemcpy(o, &run, 8);
+                o += 8;
+            } while (o < stp);
 #else
-        Z_U4 run = *from;
-        run |= run << 8;
-        run |= run << 16;
-        do {
-            zmemcpy(out, &run, 4);
-            zmemcpy(out + 4, &run, 4);
-            out += 8;
-        } while (out < stop);
+            Z_U4 run = *from;
+            run |= run << 8;
+            run |= run << 16;
+            do {
+                zmemcpy(o, &run, 4);
+                zmemcpy(o + 4, &run, 4);
+                o += 8;
+            } while (o < stp);
 #endif
-        return stop;
-    }
-    /* dist 2..7: eight bytes per step, of which the first dist are right;
-       the next step rewrites the rest. All eight are read before any are
-       written, since they overlap. */
-    do {
+            stop = stp;
+        }
+        else {
+            /* dist 2..7: eight bytes per step, of which the first dist are
+               right; the next step rewrites the rest. All eight are read
+               before any are written, since they overlap. */
+            do {
 #ifdef Z_U8
-        Z_U8 v;
-        zmemcpy(&v, from, 8);
-        zmemcpy(out, &v, 8);
+                Z_U8 v;
+                zmemcpy(&v, from, 8);
+                zmemcpy(o, &v, 8);
 #else
-        Z_U4 v0, v1;
-        zmemcpy(&v0, from, 4);
-        zmemcpy(&v1, from + 4, 4);
-        zmemcpy(out, &v0, 4);
-        zmemcpy(out + 4, &v1, 4);
+                Z_U4 v0, v1;
+                zmemcpy(&v0, from, 4);
+                zmemcpy(&v1, from + 4, 4);
+                zmemcpy(o, &v0, 4);
+                zmemcpy(o + 4, &v1, 4);
 #endif
-        out += dist;
-        from += dist;
-    } while (out < stop);
-    return stop;
+                o += dist;
+                from += dist;
+            } while (o < stp);
+            stop = stp;
+        }
+    }
+    (void)stop;   /* Safe C: stop is the new out; the caller adds len itself */
 }
 #endif
 
@@ -253,11 +280,21 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
 #endif
 
     /* copy state to local variables */
-    state = (struct inflate_state FAR *)strm->state;
-    in = strm->next_in;
+    /* Safe C: the state is non-null (the caller checked the stream); in and
+       out are bounded views of the stream's input and output, with the bounds
+       the fast loop relies on (avail_in >= 5, avail_out >= 258). */
+    state = Z_inflate_state_checked(strm);
+    if (state == Z_NULL) return;
+    in = Z_IN(strm);
+    out = Z_OUT(strm);
+    if (out == Z_NULL) return;
+    if (in == Z_NULL) return;
     last = in + (strm->avail_in - 5);
-    out = strm->next_out;
     beg = out - (start - strm->avail_out);
+    __unsafe {
+        out = __unsafe_forge_bidi_indexable(unsigned char *_Nullable, beg,
+                                            start) + (out - beg);
+    }
     end = out + (strm->avail_out - 257);
 #ifdef INFLATE_STRICT
     dmax = state->dmax;
@@ -285,7 +322,11 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
        literals and then a match, and copy_back() may write 15 bytes past the
        match). Each length/literal code starts with at least 56 bits in hold8,
        enough for a length/distance pair (at most 48 bits). */
-    if (!back && strm->avail_in >= 16 && strm->avail_out >= 2 + 258 + 15) {
+    /* Safe C: the fast loop copies matches from the window, so it needs the
+       window; without one (inflateBack into the caller's buffer) it is skipped
+       and the checked loop at the end runs. */
+    if (!back && window != Z_NULL &&
+        strm->avail_in >= 16 && strm->avail_out >= 2 + 258 + 15) {
         last8 = in + (strm->avail_in - 16);
         end8 = out + (strm->avail_out - (2 + 258 + 15));
         hold8 = hold;
@@ -377,7 +418,7 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
                                 *out++ = 0;
                             } while (--op > whave);
                             if (op == 0) {
-                                out = copy_back(out, dist, len);
+                                copy_back(out, dist, len); out += len;
                                 continue;
                             }
 #endif
@@ -403,11 +444,13 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
                         zmemcpy(out, from, op); /* from the window */
                         out += op;
                         len -= op;
-                        if (len)                /* rest from output */
-                            out = copy_back(out, dist, len);
+                        if (len)                /* rest from output */ {
+                            copy_back(out, dist, len); out += len;
+                        }
                     }
-                    else
-                        out = copy_back(out, dist, len);
+                    else {
+                        copy_back(out, dist, len); out += len;
+                    }
                 }
                 else if ((op & 64) == 0) {      /* 2nd level distance code */
                     here = dcode + here->val + (hold8 & ((1U << op) - 1));
@@ -544,7 +587,7 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
                                 *out++ = 0;
                             } while (--op > whave);
                             if (op == 0) {
-                                out = copy_back(out, dist, len);
+                                copy_back(out, dist, len); out += len;
                                 continue;
                             }
 #endif
@@ -570,11 +613,13 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
                         zmemcpy(out, from, op); /* from the window */
                         out += op;
                         len -= op;
-                        if (len)                /* rest from output */
-                            out = copy_back(out, dist, len);
+                        if (len)                /* rest from output */ {
+                            copy_back(out, dist, len); out += len;
+                        }
                     }
-                    else
-                        out = copy_back(out, dist, len);
+                    else {
+                        copy_back(out, dist, len); out += len;
+                    }
                 }
                 else if ((op & 64) == 0) {      /* 2nd level distance code */
                     here = dcode + here->val + (hold4 & ((1U << op) - 1));
@@ -711,6 +756,8 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
                         }
 #endif
                     }
+                    /* Safe C: copying from the window needs it. */
+                    if (window == Z_NULL) { state->mode = BAD; break; }
                     from = window;
                     if (wnext == 0) {           /* very common case */
                         from += wsize - op;
@@ -814,6 +861,9 @@ void ZLIB_INTERNAL inflate_fast(z_streamp strm, unsigned start) {
     hold &= (1U << bits) - 1;
 
     /* update state and return */
+    /* Safe C: in and out are the bounded views; the comparisons and the
+       arithmetic against last and end are within them. */
+    if (in == Z_NULL || out == Z_NULL) return;
     strm->next_in = in;
     strm->next_out = out;
     strm->avail_in = (unsigned)(in < last ? 5 + (last - in) : 5 - (in - last));

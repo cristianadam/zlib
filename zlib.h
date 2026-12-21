@@ -82,26 +82,42 @@ extern "C" {
   even in the case of corrupted input.
 */
 
-typedef voidpf (*alloc_func)(voidpf opaque, uInt items, uInt size);
-typedef void   (*free_func)(voidpf opaque, voidpf address);
+/* Safe C (see PORT.md): opaque is the application's private pointer, passed
+   back to zalloc/zfree and never followed by the library, so it may be null. */
+typedef voidpf (*alloc_func)(voidpf Z_NULLABLE opaque, uInt items, uInt size);
+typedef void   (*free_func)(voidpf Z_NULLABLE opaque, voidpf address);
 
 struct internal_state;
 
 typedef struct z_stream_s {
-    z_const Bytef *next_in;     /* next input byte */
+    /* Safe C (see PORT.md): next_in and next_out are borrows of the caller's
+       memory, kept for their value (Z_UNCHECKED) and followed only through the
+       bounded views Z_IN()/Z_OUT() in zutil.h, which give them the bounds of
+       avail_in / avail_out. They are null only when the matching avail is 0.
+       They are also Z_UNSAFE_INDEXABLE: a cursor kept across calls and advanced
+       one byte at a time, it can land one-past-the-end of the caller's buffer
+       when the last byte is consumed, and storing that pointer back would trip
+       the run-time cast check (a one-past-the-end pointer is not below the
+       upper bound). The attribute lifts the bounds checks on the cursor itself;
+       the bytes are still only read through the bounded views. Same pattern as
+       lz4-safe-c's dictionary cursor. They are followed only inside __unsafe.
+       msg points at a string literal or the static z_errmsg table (Z_STATIC);
+       state is owned by the stream (Z_OWNED, allocated in init, freed in end);
+       opaque is the application's private pointer, never followed (Z_UNCHECKED). */
+    z_const Bytef *Z_NULLABLE Z_UNCHECKED Z_UNSAFE_INDEXABLE next_in; /* next input byte */
     uInt     avail_in;  /* number of bytes available at next_in */
     uLong    total_in;  /* total number of input bytes read so far */
 
-    Bytef    *next_out; /* next output byte will go here */
+    Bytef    *Z_NULLABLE Z_UNCHECKED Z_UNSAFE_INDEXABLE next_out; /* next output byte will go here */
     uInt     avail_out; /* remaining free space at next_out */
     uLong    total_out; /* total number of bytes output so far */
 
-    z_const char *msg;  /* last error message, NULL if no error */
-    struct internal_state FAR *state; /* not visible by applications */
+    z_const char *Z_STATIC Z_NULLABLE msg;  /* last error message, NULL if no error */
+    struct internal_state FAR *Z_OWNED Z_NULLABLE state; /* not visible by applications, null before init */
 
-    alloc_func zalloc;  /* used to allocate the internal state */
-    free_func  zfree;   /* used to free the internal state */
-    voidpf     opaque;  /* private data object passed to zalloc and zfree */
+    alloc_func Z_NULLABLE zalloc;  /* used to allocate the internal state */
+    free_func  Z_NULLABLE zfree;   /* used to free the internal state */
+    voidpf     Z_UNCHECKED Z_NULLABLE opaque;  /* private data object passed to zalloc and zfree */
 
     int     data_type;  /* best guess about the data type: binary or text
                            for deflate, or the decoding state for inflate */
@@ -120,12 +136,12 @@ typedef struct gz_header_s {
     uLong   time;       /* modification time */
     int     xflags;     /* extra flags (not used when writing a gzip file) */
     int     os;         /* operating system */
-    Bytef   *extra;     /* pointer to extra field or Z_NULL if none */
+    Bytef   *Z_UNCHECKED Z_COUNTED_BY(extra_len) Z_NULLABLE extra;  /* pointer to extra field or Z_NULL if none */
     uInt    extra_len;  /* extra field length (valid if extra != Z_NULL) */
     uInt    extra_max;  /* space at extra (only when reading header) */
-    Bytef   *name;      /* pointer to zero-terminated file name or Z_NULL */
+    Bytef   *Z_UNCHECKED Z_NULLABLE Z_NULL_TERMINATED name;   /* pointer to zero-terminated file name or Z_NULL */
     uInt    name_max;   /* space at name (only when reading header) */
-    Bytef   *comment;   /* pointer to zero-terminated comment or Z_NULL */
+    Bytef   *Z_UNCHECKED Z_NULLABLE Z_NULL_TERMINATED comment; /* pointer to zero-terminated comment or Z_NULL */
     uInt    comm_max;   /* space at comment (only when reading header) */
     int     hcrc;       /* true if there was or will be a header crc */
     int     done;       /* true when done reading gzip header (not used
@@ -616,7 +632,7 @@ ZEXTERN int ZEXPORT deflateInit2(z_streamp strm,
 */
 
 ZEXTERN int ZEXPORT deflateSetDictionary(z_streamp strm,
-                                         const Bytef *dictionary,
+                                         const Bytef *Z_COUNTED_BY(dictLength) dictionary,
                                          uInt  dictLength);
 /*
      Initializes the compression dictionary from the given byte sequence
@@ -912,7 +928,7 @@ ZEXTERN int ZEXPORT inflateInit2(z_streamp strm,
 */
 
 ZEXTERN int ZEXPORT inflateSetDictionary(z_streamp strm,
-                                         const Bytef *dictionary,
+                                         const Bytef *Z_COUNTED_BY(dictLength) dictionary,
                                          uInt  dictLength);
 /*
      Initializes the decompression dictionary from the given uncompressed byte
@@ -1135,8 +1151,22 @@ ZEXTERN int ZEXPORT inflateBackInit(z_streamp strm, int windowBits,
    the version of the header file.
 */
 
+/* Safe C (see PORT.md): the inflateBack input callback provides a buffer by
+   writing a pointer through its second parameter. Safe C has no rule for a
+   function pointer whose parameter is a pointer to a pointer, so under
+   __SAFE_C__ the callback takes a holder struct whose buffer field is a
+   borrow (Z_UNCHECKED); the application's in() writes the pointer into it.
+   See infback.c. For every other compiler the upstream signature is kept
+   unchanged, so existing inflateBack() applications keep compiling. */
+#ifdef __SAFE_C__
+typedef struct in_holder_s {
+    z_const unsigned char FAR *Z_UNCHECKED buf;
+} in_holder;
+typedef unsigned (*in_func)(void FAR *, in_holder *);
+#else
 typedef unsigned (*in_func)(void FAR *,
                             z_const unsigned char FAR * FAR *);
+#endif
 typedef int (*out_func)(void FAR *, unsigned char FAR *, unsigned);
 
 ZEXTERN int ZEXPORT inflateBack(z_streamp strm,
@@ -1276,10 +1306,10 @@ ZEXTERN uLong ZEXPORT zlibCompileFlags(void);
    type for lengths.  Note that a long is 32 bits on Windows.
 */
 
-ZEXTERN int ZEXPORT compress(Bytef *dest, uLongf *destLen,
-                             const Bytef *source, uLong sourceLen);
-ZEXTERN int ZEXPORT compress_z(Bytef *dest, z_size_t *destLen,
-                               const Bytef *source, z_size_t sourceLen);
+ZEXTERN int ZEXPORT compress(Bytef *Z_NULLABLE dest, uLongf *destLen,
+                             const Bytef *Z_NULLABLE source, uLong sourceLen);
+ZEXTERN int ZEXPORT compress_z(Bytef *Z_NULLABLE dest, z_size_t *destLen,
+                               const Bytef *Z_NULLABLE source, z_size_t sourceLen);
 /*
      Compresses the source buffer into the destination buffer.  sourceLen is
    the byte length of the source buffer.  Upon entry, destLen is the total size
@@ -1293,11 +1323,11 @@ ZEXTERN int ZEXPORT compress_z(Bytef *dest, z_size_t *destLen,
    buffer.
 */
 
-ZEXTERN int ZEXPORT compress2(Bytef *dest, uLongf *destLen,
-                              const Bytef *source, uLong sourceLen,
+ZEXTERN int ZEXPORT compress2(Bytef *Z_NULLABLE dest, uLongf *destLen,
+                              const Bytef *Z_NULLABLE source, uLong sourceLen,
                               int level);
-ZEXTERN int ZEXPORT compress2_z(Bytef *dest, z_size_t *destLen,
-                                const Bytef *source, z_size_t sourceLen,
+ZEXTERN int ZEXPORT compress2_z(Bytef *Z_NULLABLE dest, z_size_t *destLen,
+                                const Bytef *Z_NULLABLE source, z_size_t sourceLen,
                                 int level);
 /*
      Compresses the source buffer into the destination buffer.  The level
@@ -1320,10 +1350,10 @@ ZEXTERN z_size_t ZEXPORT compressBound_z(z_size_t sourceLen);
    compress() or compress2() call to allocate the destination buffer.
 */
 
-ZEXTERN int ZEXPORT uncompress(Bytef *dest, uLongf *destLen,
-                               const Bytef *source, uLong sourceLen);
-ZEXTERN int ZEXPORT uncompress_z(Bytef *dest, z_size_t *destLen,
-                                 const Bytef *source, z_size_t sourceLen);
+ZEXTERN int ZEXPORT uncompress(Bytef *Z_NULLABLE dest, uLongf *destLen,
+                               const Bytef *Z_NULLABLE source, uLong sourceLen);
+ZEXTERN int ZEXPORT uncompress_z(Bytef *Z_NULLABLE dest, z_size_t *destLen,
+                                 const Bytef *Z_NULLABLE source, z_size_t sourceLen);
 /*
      Decompresses the source buffer into the destination buffer.  sourceLen is
    the byte length of the source buffer.  On entry, *destLen is the total size
@@ -1340,10 +1370,10 @@ ZEXTERN int ZEXPORT uncompress_z(Bytef *dest, z_size_t *destLen,
    buffer with the uncompressed data up to that point.
 */
 
-ZEXTERN int ZEXPORT uncompress2(Bytef *dest, uLongf *destLen,
-                                const Bytef *source, uLong *sourceLen);
-ZEXTERN int ZEXPORT uncompress2_z(Bytef *dest, z_size_t *destLen,
-                                  const Bytef *source, z_size_t *sourceLen);
+ZEXTERN int ZEXPORT uncompress2(Bytef *Z_NULLABLE dest, uLongf *destLen,
+                                const Bytef *Z_NULLABLE source, uLong *sourceLen);
+ZEXTERN int ZEXPORT uncompress2_z(Bytef *Z_NULLABLE dest, z_size_t *destLen,
+                                  const Bytef *Z_NULLABLE source, z_size_t *sourceLen);
 /*
      Same as uncompress, except that sourceLen is a pointer, where the
    length of the source is *sourceLen.  On return, *sourceLen is the number of
@@ -1820,7 +1850,7 @@ ZEXTERN void ZEXPORT gzclearerr(gzFile file);
    library.
 */
 
-ZEXTERN uLong ZEXPORT adler32(uLong adler, const Bytef *buf, uInt len);
+ZEXTERN uLong ZEXPORT adler32(uLong adler, const Bytef *Z_NULLABLE Z_COUNTED_BY(len) buf, uInt len);
 /*
      Update a running Adler-32 checksum with the bytes buf[0..len-1] and
    return the updated checksum. An Adler-32 value is in the range of a 32-bit
@@ -1840,7 +1870,7 @@ ZEXTERN uLong ZEXPORT adler32(uLong adler, const Bytef *buf, uInt len);
      if (adler != original_adler) error();
 */
 
-ZEXTERN uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf,
+ZEXTERN uLong ZEXPORT adler32_z(uLong adler, const Bytef *Z_NULLABLE Z_COUNTED_BY(len) buf,
                                 z_size_t len);
 /*
      Same as adler32(), but with a size_t length.  Note that a long is 32 bits
@@ -1859,7 +1889,7 @@ ZEXTERN uLong ZEXPORT adler32_combine(uLong adler1, uLong adler2,
    negative, the result has no meaning or utility.
 */
 
-ZEXTERN uLong ZEXPORT crc32(uLong crc, const Bytef *buf, uInt len);
+ZEXTERN uLong ZEXPORT crc32(uLong crc, const Bytef *Z_NULLABLE Z_COUNTED_BY(len) buf, uInt len);
 /*
      Update a running CRC-32 with the bytes buf[0..len-1] and return the
    updated CRC-32. A CRC-32 value is in the range of a 32-bit unsigned integer.
@@ -1877,7 +1907,7 @@ ZEXTERN uLong ZEXPORT crc32(uLong crc, const Bytef *buf, uInt len);
      if (crc != original_crc) error();
 */
 
-ZEXTERN uLong ZEXPORT crc32_z(uLong crc, const Bytef *buf,
+ZEXTERN uLong ZEXPORT crc32_z(uLong crc, const Bytef *Z_NULLABLE Z_COUNTED_BY(len) buf,
                               z_size_t len);
 /*
      Same as crc32(), but with a size_t length.  Note that a long is 32 bits on
@@ -1969,7 +1999,7 @@ ZEXTERN int ZEXPORT inflateBackInit_(z_streamp strm, int windowBits,
  */
 struct gzFile_s {
     unsigned have;
-    unsigned char *next;
+    unsigned char *Z_UNCHECKED next;   /* Safe C: a borrow of the buffer */
     z_off64_t pos;
 };
 ZEXTERN int ZEXPORT gzgetc_(gzFile file);       /* backward compatibility */

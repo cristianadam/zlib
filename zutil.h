@@ -21,6 +21,24 @@
 
 #include "zlib.h"
 
+/* Safe C (see PORT.md): the annotation header. Under -fsafe-c the compiler
+   includes its own copy first and this one is a no-op (same include guard);
+   for every other compiler it defines the annotations as nothing and _Set()
+   as the two assignments it stands for, so the library sources compile
+   unchanged. */
+#include "safec.h"
+
+/* Safe C: forge a bounded (bidirectionally indexable) view of an array. The
+   third argument to __unsafe_forge_bidi_indexable is a byte size, not an
+   element count, so it is the count times the element size; pass the target
+   pointer type T and the pointer P and this computes the byte size from P's
+   pointee, so the result's __counted_by(count) matches what the forge
+   records. For a one-byte element type this is the count itself. Defined here
+   (not in safec.h) because -fsafe-c auto-includes its own safec.h, which
+   makes the local one a no-op; zutil.h is always processed. */
+#define Z_FORGE_VIEW(T, P, count) \
+    __unsafe_forge_bidi_indexable(T, (P), (z_size_t)(count) * sizeof(*((P))))
+
 #if defined(STDC) && !defined(Z_SOLO)
 #  if !(defined(_WIN32_WCE) && defined(_MSC_VER))
 #    include <stddef.h>
@@ -356,15 +374,205 @@ int ZLIB_INTERNAL crc32_hw_built(void);
 #endif
 
 #ifndef Z_SOLO
-   voidpf ZLIB_INTERNAL zcalloc(voidpf opaque, unsigned items,
+   voidpf Z_NULLABLE ZLIB_INTERNAL zcalloc(voidpf opaque, unsigned items,
                                 unsigned size);
    void ZLIB_INTERNAL zcfree(voidpf opaque, voidpf ptr);
 #endif
 
+#ifdef __SAFE_C__
+/* Safe C: the length of a caller's zero-terminated string (a gzip header
+   name or comment). The sanctioned __null_terminated_to_indexable conversion
+   scans for the terminator at run time (trapping if the caller broke the
+   contract) and the converted pointer's upper bound is the terminator's
+   address, so the length is the distance; the NUL itself is not in the
+   view. */
+__attribute__((unused)) static z_size_t
+Z_TERM_LEN(const Bytef *Z_NULLABLE Z_NULL_TERMINATED s) {
+    if (s == Z_NULL) return 0;
+    const Bytef *__bidi_indexable q = __null_terminated_to_indexable(s);
+    return (z_size_t)(__ptr_upper_bound(q) - q);
+}
+
+/* Safe C: the stream's allocator and free are function pointers that may be
+   null (the stream checks them before use). Z_ALLOC calls the allocator and
+   forges the result with the size asked for, as an owner; the cast to the
+   type a caller wants is done in Z_CAST_PTR, a small __unsafe function (the
+   memory is fresh, so the cast forges no pointer). Trusted: the application's
+   allocator returns the bytes it was asked for, or null (zlib.h's contract). */
+__unsafe static void *_Owned Z_NULLABLE
+Z_ALLOC_RAW(void *Z_NULLABLE opaque, alloc_func a, unsigned items, unsigned size) {
+    void *__single Z_NULLABLE p = a(opaque, items, size);
+    return __unsafe_forge_bidi_indexable(void *_Owned, p,
+        (z_size_t)items * size);
+}
+/* Safe C: read the stream's opaque pointer (a Z_UNCHECKED borrow of the
+   application's private data, never followed) into a plain pointer for the
+   allocator calls. The one __unsafe the allocator helpers need. */
+__attribute__((unused)) static voidpf Z_NULLABLE
+Z_opaque(z_streamp strm) {
+    voidpf __single Z_NULLABLE op;
+    __unsafe { op = (strm)->opaque; }
+    return op;
+}
+
+__attribute__((unused)) static void *_Owned Z_NULLABLE
+Z_ALLOC(z_streamp strm, unsigned items, unsigned size) {
+    alloc_func a = (strm)->zalloc;
+    if (a == Z_NULL) return Z_NULL;
+    return Z_ALLOC_RAW(Z_opaque(strm), a, items, size);
+}
+/* Safe C: cast a fresh allocation to the type it holds. */
+__attribute__((unused)) static void *_Owned Z_NULLABLE
+Z_CAST_PTR(void *_Owned Z_NULLABLE p) {
+    return p;
+}
+__unsafe __attribute__((unused)) static void
+Z_FREE(z_streamp strm, void *_Owned Z_NULLABLE addr) {
+    free_func f = (strm)->zfree;
+    void *__single Z_NULLABLE op = (strm)->opaque;
+    if (addr != Z_NULL && f != Z_NULL)
+        f(op, addr);
+}
+#define ZALLOC(strm, items, size) Z_CAST_PTR(Z_ALLOC((strm), (items), (size)))
+#define ZFREE(strm, addr)  Z_FREE((strm), (addr))
+#define TRY_FREE(s, p) {if (p) ZFREE(s, p);}
+#else
 #define ZALLOC(strm, items, size) \
            (*((strm)->zalloc))((strm)->opaque, (items), (size))
 #define ZFREE(strm, addr)  (*((strm)->zfree))((strm)->opaque, (voidpf)(addr))
 #define TRY_FREE(s, p) {if (p) ZFREE(s, p);}
+#endif
+
+#ifdef __SAFE_C__
+/* Safe C (see PORT.md): a bounded view of a caller buffer, given once where it
+   comes in. The API pairs each buffer pointer with a size (zlib.h's contract);
+   this gives the pointer that size, so the library's accesses are checked
+   against it. A null buffer (size 0) becomes an empty view no access can
+   reach. Trusted: the caller's buffer really holds n bytes, or is null. The
+   forge is the only unsafe part; the rest is ordinary code. Other compilers:
+   casts. */
+__attribute__((unused)) static Bytef *__counted_by(n)
+Z_BYTES(Bytef *Z_NULLABLE p, z_size_t n) {
+    static const Bytef noBytes[1] = { 0 };
+    if (p == Z_NULL) __unsafe { return __unsafe_forge_bidi_indexable(Bytef *, (Bytef *)noBytes, 0); }
+    __unsafe { return __unsafe_forge_bidi_indexable(Bytef *, p, n); }
+}
+__attribute__((unused)) static const Bytef *__counted_by(n)
+Z_CBYTES(const Bytef *Z_NULLABLE p, z_size_t n) {
+    static const Bytef noBytes[1] = { 0 };
+    if (p == Z_NULL) __unsafe { return __unsafe_forge_bidi_indexable(const Bytef *, noBytes, 0); }
+    __unsafe { return __unsafe_forge_bidi_indexable(const Bytef *, p, n); }
+}
+
+/* Safe C: copy n bytes from a bounded source to a caller buffer. The source
+   is given its bounds (it is the window, counted by its size), so the copy is
+   checked; the destination is the caller's own buffer. */
+__attribute__((unused)) static void
+Z_COPY_BYTES(Bytef *Z_COUNTED_BY(n) dst, const Bytef *Z_COUNTED_BY(n) src, z_size_t n) {
+    zmemcpy(dst, src, n);
+}
+
+/* Safe C: the stream's input and output buffers are borrows of the caller's
+   memory (z_stream's next_in / next_out, _Unchecked Z_UNSAFE_INDEXABLE), kept
+   for their value and followed only through these views, which give them the
+   bounds of avail_in / avail_out. The stream's entry points reject a null
+   next_out, and a null next_in only with avail_in 0, so the view is empty
+   exactly when there is no work. Trusted: the API pairs each pointer with its
+   count (zlib.h). The cursor fields are __unsafe_indexable (they can land
+   one-past-the-end when the buffer is consumed), so they cannot be converted
+   to a plain pointer implicitly; reading one goes through __unsafe_forge_single,
+   the sanctioned conversion (a bounds-less single pointer), inside __unsafe. */
+/* The view functions carry the count in their result type, so a caller that
+   assigns the result to a local keeps the bounds (a plain helper function's
+   result would come back uncounted). */
+/* Safe C: read a __unsafe_indexable cursor field into a plain pointer. The
+   field can hold a one-past-the-end value (the cursor after the last byte was
+   consumed), so it has no implicit conversion to a plain pointer; this is the
+   sanctioned conversion, a bounds-less single pointer. The function is __unsafe
+   (the forge turns off the checks); trusted: the field is a borrow of the
+   caller's buffer, kept for its value, and the caller has checked the matching
+   avail count before following it. */
+__attribute__((unused)) __unsafe static const Bytef *Z_NULLABLE
+Z_READ_IN(z_streamp strm) {
+    return __unsafe_forge_single(const Bytef *Z_NULLABLE, strm->next_in);
+}
+__attribute__((unused)) __unsafe static Bytef *Z_NULLABLE
+Z_READ_OUT(z_streamp strm) {
+    return __unsafe_forge_single(Bytef *Z_NULLABLE, strm->next_out);
+}
+__attribute__((unused)) static const Bytef *Z_NULLABLE __counted_by(n)
+Z_IN_VIEW_T(z_streamp strm, z_size_t n) {
+    /* Safe C: next_in is a borrow (Z_UNCHECKED Z_UNSAFE_INDEXABLE); read it and
+       let Z_CBYTES give it its bounds, which is the trusted step. */
+    const Bytef *Z_NULLABLE p = Z_READ_IN(strm);
+    return Z_CBYTES(p, n);
+}
+__attribute__((unused)) static Bytef *Z_NULLABLE __counted_by(n)
+Z_OUT_VIEW_T(z_streamp strm, z_size_t n) {
+    Bytef *Z_NULLABLE p = Z_READ_OUT(strm);
+    return Z_BYTES(p, n);
+}
+#define Z_IN(strm) Z_IN_VIEW_T((strm), (strm)->avail_in)
+#define Z_OUT(strm) Z_OUT_VIEW_T((strm), (strm)->avail_out)
+
+/* Safe C: ZALLOC goes through the stream's allocator, a function pointer whose
+   result size the compiler cannot verify. These do the allocation and then
+   forge the result with the size asked for, so assigning it to a bounded field
+   or indexing it is checked; they return null on failure, as ZALLOC does.
+   Trusted: the application's allocator returns the bytes it was asked for, or
+   null (zlib.h's contract). The forge is the only unsafe part. Z_ALLOC_BYTES
+   bounds items*size bytes; Z_ALLOC_USH bounds items elements of a two-byte
+   type (Pos). Other compilers: the plain ZALLOC casts. */
+__attribute__((unused)) static voidpf Z_NULLABLE
+Z_ALLOC_CALL(z_streamp strm, uInt items, uInt size) {
+    alloc_func a = (strm)->zalloc;
+    if (a == Z_NULL) return Z_NULL;
+    return a(Z_opaque(strm), items, size);
+}
+__attribute__((unused)) static Bytef *Z_NULLABLE __counted_by(items * size)
+Z_ALLOC_BYTES(z_streamp strm, uInt items, uInt size) {
+    voidpf __single Z_NULLABLE p = Z_ALLOC_CALL(strm, items, size);
+    if (p == Z_NULL) return Z_NULL;
+    __unsafe { return __unsafe_forge_bidi_indexable(Bytef *, p, (z_size_t)items * size); }
+}
+__attribute__((unused)) static ush *Z_NULLABLE __counted_by(items)
+Z_ALLOC_USH(z_streamp strm, uInt items, uInt size) {
+    voidpf __single Z_NULLABLE p = Z_ALLOC_CALL(strm, items, size);
+    if (p == Z_NULL) return Z_NULL;
+    /* Safe C: a fresh allocation forges cleanly only as bytes (a multi-byte
+       element type trips the runtime forge bounds check), so forge items*size
+       bytes, then cast to the two-byte element type. */
+    __unsafe {
+        Bytef *b = __unsafe_forge_bidi_indexable(Bytef *, p, (z_size_t)items * size);
+        return (ush *)b;
+    }
+}
+/* Safe C: Z_FORGE_STATE / Z_ALLOC_STATE are defined in deflate.h, after the
+   complete struct internal_state definition (the forge needs the complete
+   type for its runtime bounds check). */
+/* Safe C: free a struct that holds pointers. The allocator takes a void*,
+   which would let it write any bytes and forge a pointer; the cast is done
+   here, in a small __unsafe function that only casts. */
+__unsafe __attribute__((unused)) static voidpf Z_NULLABLE
+Z_VOIDPTR(struct internal_state *Z_NULLABLE p) {
+    return (voidpf)p;
+}
+
+#else
+#  define Z_BYTES(p, n) ((Bytef *)(p))
+#  define Z_TERM_LEN(s) ((z_size_t)strlen((const char *)(s)))
+#  define Z_CBYTES(p, n) ((z_const Bytef *)(p))
+#  define Z_COPY_BYTES(d, s, n) zmemcpy((d), (s), (n))
+#  define Z_ALLOC_CALL(strm, items, size) (ZALLOC((strm), (items), (size)))
+#  define Z_ALLOC_BYTES(strm, items, size) ((Bytef *)ZALLOC((strm), (items), (size)))
+#  define Z_ALLOC_USH(strm, items, size) ((ush *)ZALLOC((strm), (items), (size)))
+#  define Z_ALLOC_STATE(strm) ((struct internal_state *)ZALLOC((strm), 1, sizeof(struct internal_state)))
+#  define Z_VOIDPTR(p) ((voidpf)(p))
+#  define Z_IN(strm) ((strm)->next_in)
+#  define Z_OUT(strm) ((strm)->next_out)
+#  define Z_READ_IN(strm) ((strm)->next_in)
+#  define Z_READ_OUT(strm) ((strm)->next_out)
+#endif
 
 /* Reverse the bytes in a 32-bit value */
 #define ZSWAP32(q) ((((q) >> 24) & 0xff) + (((q) >> 8) & 0xff00) + \

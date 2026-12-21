@@ -88,10 +88,20 @@ typedef struct ct_data_s {
 typedef struct static_tree_desc_s  static_tree_desc;
 
 typedef struct tree_desc_s {
-    ct_data *dyn_tree;           /* the dynamic tree */
+    /* Safe C (see PORT.md): the live fields are max_code (set by build_tree)
+       and stat_desc (a borrow of the static desc). The dynamic trees are
+       worked on through stack copies and Z_dyn_tree_view, so no tree pointer
+       or element count is stored here (they were dead: nothing read them). */
     int     max_code;            /* largest code with non zero frequency */
-    const static_tree_desc *stat_desc;  /* the corresponding static tree */
+    const static_tree_desc *Z_NULLABLE Z_UNCHECKED stat_desc;  /* the corresponding static tree */
 } FAR tree_desc;
+
+/* Safe C: attach the static desc to a tree desc. */
+__attribute__((unused)) static void
+Z_tree_desc_init(struct tree_desc_s *d, const static_tree_desc *Z_NULLABLE statdesc) {
+    d->stat_desc = statdesc;
+}
+#define Z_TREE_DESC_INIT(desc, statdesc) Z_tree_desc_init((desc), (statdesc))
 
 typedef ush Pos;
 typedef Pos FAR Posf;
@@ -102,14 +112,17 @@ typedef unsigned IPos;
  */
 
 typedef struct internal_state {
-    z_streamp strm;      /* pointer back to this zlib stream */
+    /* Safe C (see PORT.md): strm is a back pointer to the stream that owns
+       this state; the buffers are owned by the state (freed in deflateEnd);
+       gzhead and the tree descs are borrows of caller/static data. */
+    z_streamp Z_UNCHECKED strm;      /* pointer back to this zlib stream */
     int   status;        /* as the name implies */
-    Bytef *pending_buf;  /* output still pending */
+    Bytef *Z_OWNED Z_COUNTED_BY(pending_buf_size) pending_buf;  /* output still pending */
     ulg   pending_buf_size; /* size of pending_buf */
-    Bytef *pending_out;  /* next pending byte to output to the stream */
+    Bytef *Z_UNCHECKED pending_out;  /* next pending byte to output to the stream */
     ulg   pending;       /* nb of bytes in the pending buffer */
     int   wrap;          /* bit 0 true for zlib, bit 1 true for gzip */
-    gz_headerp  gzhead;  /* gzip header information to write */
+    gz_headerp  Z_NULLABLE Z_UNCHECKED gzhead;  /* gzip header information to write, or null */
     ulg   gzindex;       /* where in extra, name, or comment */
     Byte  method;        /* can only be DEFLATED */
     int   last_flush;    /* value of flush param for previous deflate call */
@@ -120,7 +133,7 @@ typedef struct internal_state {
     uInt  w_bits;        /* log2(w_size)  (8..16) */
     uInt  w_mask;        /* w_size - 1 */
 
-    Bytef *window;
+    Bytef *Z_OWNED Z_COUNTED_BY(window_size) window;
     /* Sliding window. Input bytes are read into the second half of the window,
      * and move to the first half later to keep a dictionary of at least wSize
      * bytes. With this organization, matches are limited to a distance of
@@ -135,13 +148,13 @@ typedef struct internal_state {
      * is directly used as sliding window.
      */
 
-    Posf *prev;
+    Posf *Z_OWNED Z_COUNTED_BY(w_size) prev;
     /* Link to older string with same hash index. To limit the size of this
      * array to 64K, this link is maintained only for the last 32K strings.
      * An index in this array is thus a window index modulo 32K.
      */
 
-    Posf *head; /* Heads of the hash chains or NIL. */
+    Posf *Z_OWNED Z_COUNTED_BY(hash_size) head; /* Heads of the hash chains or NIL. */
 
     uInt  ins_h;          /* hash index of string to be inserted */
     uInt  hash_size;      /* number of elements in hash table */
@@ -227,7 +240,7 @@ typedef struct internal_state {
     uchf *l_buf;          /* buffer for literals/lengths */
 #else
 #   define LIT_BUFS 4
-    uchf *sym_buf;        /* buffer for distances and literals/lengths */
+    uchf *Z_OWNED Z_COUNTED_BY(lit_bufsize * 3) sym_buf;        /* buffer for distances and literals/lengths */
 #endif
 
     uInt  lit_bufsize;
@@ -287,6 +300,49 @@ typedef struct internal_state {
 
 } FAR deflate_state;
 
+/* Safe C: the stream's state is an opaque struct internal_state*, which is
+   really this deflate_state. These cast between the two in a small __unsafe
+   function that only casts (the memory holds no pointers the cast would
+   forge). Z_DEFLATE_STATE returns null if the state is null. */
+__unsafe __attribute__((unused)) static deflate_state *Z_NULLABLE
+Z_deflate_state_cast(struct internal_state *Z_NULLABLE st) {
+    return (deflate_state *)st;
+}
+#define Z_CAST_DEFLATE_STATE(st) Z_deflate_state_cast(st)
+
+/* Safe C: allocate one struct internal_state. A fresh allocation forges cleanly
+   only as bytes (a struct element type trips the runtime forge bounds check),
+   so forge sizeof bytes, then cast to the struct type. The state is then a
+   bounded object, so its interior arrays (dyn_ltree, work, codes, ...) get
+   bounds. Defined here, after the complete struct internal_state definition.
+   Other compilers take the ZALLOC fallback in zutil.h. */
+#ifdef __SAFE_C__
+__unsafe __attribute__((unused)) static struct internal_state *Z_NULLABLE
+Z_FORGE_STATE(voidpf Z_NULLABLE p) {
+    if (p == Z_NULL) return Z_NULL;
+    Bytef *b = __unsafe_forge_bidi_indexable(Bytef *, p,
+                                             sizeof(struct internal_state));
+    return (struct internal_state *)b;
+}
+#define Z_ALLOC_STATE(strm) \
+    Z_FORGE_STATE(Z_ALLOC_CALL((strm), 1, sizeof(struct internal_state)))
+#endif
+
+__unsafe __attribute__((unused)) static struct internal_state *Z_NULLABLE
+Z_internal_state_of_deflate(deflate_state *Z_NULLABLE p) {
+    return (struct internal_state *)p;
+}
+
+/* Safe C: zero a deflate_state. Function-level __unsafe: the struct holds
+   pointers, so passing it to zmemzero (a void* parameter) is a conversion
+   the checker has no rule for; the cast is done here. Trusted: the state
+   was just allocated and holds no live pointers yet (it is zeroed right
+   after allocation, before any field is set). */
+__unsafe __attribute__((unused)) static void
+Z_ZERO_DEFLATE_STATE(deflate_state *p) {
+    zmemzero(p, sizeof(deflate_state));
+}
+
 /* Output a byte on the stream.
  * IN assertion: there is enough room in pending_buf.
  */
@@ -310,11 +366,11 @@ typedef struct internal_state {
         /* in trees.c */
 void ZLIB_INTERNAL _tr_init(deflate_state *s);
 int ZLIB_INTERNAL _tr_tally(deflate_state *s, unsigned dist, unsigned lc);
-void ZLIB_INTERNAL _tr_flush_block(deflate_state *s, charf *buf,
+void ZLIB_INTERNAL _tr_flush_block(deflate_state *s, const Bytef *Z_NULLABLE buf,
                                    ulg stored_len, int last);
 void ZLIB_INTERNAL _tr_flush_bits(deflate_state *s);
 void ZLIB_INTERNAL _tr_align(deflate_state *s);
-void ZLIB_INTERNAL _tr_stored_block(deflate_state *s, charf *buf,
+void ZLIB_INTERNAL _tr_stored_block(deflate_state *s, const Bytef *Z_NULLABLE buf,
                                     ulg stored_len, int last);
 
 #define d_code(dist) \
@@ -328,11 +384,11 @@ void ZLIB_INTERNAL _tr_stored_block(deflate_state *s, charf *buf,
 /* Inline versions of _tr_tally for speed: */
 
 #if defined(GEN_TREES_H) || !defined(STDC)
-  extern uch ZLIB_INTERNAL _length_code[];
-  extern uch ZLIB_INTERNAL _dist_code[];
+  extern uch ZLIB_INTERNAL _length_code[MAX_MATCH-MIN_MATCH+1];
+  extern uch ZLIB_INTERNAL _dist_code[512];
 #else
-  extern const uch ZLIB_INTERNAL _length_code[];
-  extern const uch ZLIB_INTERNAL _dist_code[];
+  extern const uch ZLIB_INTERNAL _length_code[MAX_MATCH-MIN_MATCH+1];
+  extern const uch ZLIB_INTERNAL _dist_code[512];
 #endif
 
 #ifdef LIT_MEM

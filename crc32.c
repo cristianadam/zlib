@@ -32,6 +32,15 @@
 
 #include "zutil.h"      /* for Z_U4, Z_U8, z_crc_t, and FAR definitions */
 
+/* Safe C: the PCLMUL, Zbc and ARM CRC-32 instruction paths load and store
+   memory through unchecked builtins and untyped word pointers, which Safe C
+   refuses. The portable braided/byte-table paths below compute the same CRC.
+   See PORT.md. */
+#ifdef __SAFE_C__
+#  define Z_NO_PCLMUL
+#  define Z_NO_ZBC
+#endif
+
 #ifdef HAVE_S390X_VX
 #  include "contrib/crc32vx/crc32_vx_hooks.h"
 #endif
@@ -199,7 +208,12 @@
 #  ifdef MAKECRCH
 #    define W 8         /* required for MAKECRCH */
 #  else
-#    define W DEF_W
+#    ifdef __SAFE_C__
+       /* Safe C: the braided path reads unaligned words through a pointer of
+          the wrong type, which Safe C refuses; use the byte-table path. */
+#    else
+#      define W DEF_W
+#    endif
 #  endif
 #endif
 #ifdef W
@@ -240,9 +254,11 @@
 
   The build can define Z_NO_ARMCRC32_RT to disallow the run-time check.
  */
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(Z_U8)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(Z_U8) && \
+    !defined(__SAFE_C__)
+   /* Safe C: the ARM CRC-32 instruction path is unchecked; see above. */
 #  define ARMCRC32_WORD 8               /* eight bytes per instruction */
-#elif defined(__arm__) && defined(Z_U4)
+#elif defined(__arm__) && defined(Z_U4) && !defined(__SAFE_C__)
 #  define ARMCRC32_WORD 4               /* four bytes per instruction */
 #endif
 #if defined(ARMCRC32_WORD) && (defined(__ARMEB__) || \
@@ -1299,7 +1315,9 @@ local ARMCRC32_ATTR uLong crc32_arm(uLong crc, const unsigned char FAR *buf,
 
 #ifndef ARMCRC32_RT
 /* ========================================================================= */
-uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
+uLong ZEXPORT crc32_z(uLong crc,
+                      const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
+                      z_size_t len) {
     return crc32_arm(crc, buf, len);
 }
 #endif
@@ -1603,21 +1621,23 @@ local uLong crc32_braid(uLong crc, const unsigned char FAR *buf,
         buf = (unsigned char const *)words;
     }
 
-    /* Complete the computation of the CRC on any remaining bytes. */
+    /* Complete the computation of the CRC on any remaining bytes. Safe C:
+       the reads are indexed and the pointer moves with its count, _Set, once
+       per group, so every access is checked against the buffer's bounds. */
     while (len >= 8) {
-        len -= 8;
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[0]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[1]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[2]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[3]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[4]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[5]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[6]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[7]) & 0xff];
+        _Set(buf, len, buf + 8, len - 8);
     }
     while (len) {
-        len--;
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[0]) & 0xff];
+        _Set(buf, len, buf + 1, len - 1);
     }
 
     return crc;
@@ -2480,7 +2500,9 @@ local PCLMUL_NOINLINE uLong crc32_soft(uLong crc,
 local ZBC_NOINLINE uLong crc32_soft(uLong crc, const unsigned char FAR *buf,
                                     z_size_t len) {
 #else
-uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
+uLong ZEXPORT crc32_z(uLong crc,
+                      const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
+                      z_size_t len) {
 #endif
     /* Return initial CRC, if requested. */
     if (buf == Z_NULL) return 0;
@@ -2745,21 +2767,23 @@ uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
 
 #endif /* W */
 
-    /* Complete the computation of the CRC on any remaining bytes. */
+    /* Complete the computation of the CRC on any remaining bytes. Safe C:
+       the reads are indexed and the pointer moves with its count, _Set, once
+       per group, so every access is checked against the buffer's bounds. */
     while (len >= 8) {
-        len -= 8;
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[0]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[1]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[2]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[3]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[4]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[5]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[6]) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[7]) & 0xff];
+        _Set(buf, len, buf + 8, len - 8);
     }
     while (len) {
-        len--;
-        crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
+        crc = (crc >> 8) ^ crc_table[(crc ^ buf[0]) & 0xff];
+        _Set(buf, len, buf + 1, len - 1);
     }
 
     /* Return the CRC, post-conditioned. */
@@ -2774,7 +2798,9 @@ uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
 #endif
 
 /* ========================================================================= */
-uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
+uLong ZEXPORT crc32_z(uLong crc,
+                      const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
+                      z_size_t len) {
     int caps;
 
 #if Z_ARMCRC32_PROBE_LEN > 0
@@ -2805,7 +2831,9 @@ uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
 #  define PCLMUL_TAIL
 #endif
 /* ========================================================================= */
-uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
+uLong ZEXPORT crc32_z(uLong crc,
+                      const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
+                      z_size_t len) {
 #ifndef DYNAMIC_CRC_TABLE
     if (len <= 4) {
         if (buf == Z_NULL)
@@ -2852,7 +2880,9 @@ uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
 
 #ifdef ZBC
 /* ========================================================================= */
-uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
+uLong ZEXPORT crc32_z(uLong crc,
+                      const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
+                      z_size_t len) {
 #ifndef DYNAMIC_CRC_TABLE
     if (len <= 4) {
         if (buf == Z_NULL)
@@ -2891,7 +2921,9 @@ uLong ZEXPORT crc32_z(uLong crc, const unsigned char FAR *buf, z_size_t len) {
 #endif /* ZBC */
 
 /* ========================================================================= */
-uLong ZEXPORT crc32(uLong crc, const unsigned char FAR *buf, uInt len) {
+uLong ZEXPORT crc32(uLong crc,
+                    const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
+                    uInt len) {
     #ifdef HAVE_S390X_VX
     return crc32_z_hook(crc, buf, len);
     #endif

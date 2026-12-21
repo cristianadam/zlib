@@ -245,7 +245,13 @@
 #endif
 
 #ifndef z_const
-#  ifdef ZLIB_CONST
+  /* Safe C (see PORT.md): the input pointers (next_in, msg, the dictionary
+     arguments) are read-only. Make them genuinely const under Safe C, so the
+     library's stores of const buffers and of string literals into msg are not
+     const-drops. For other compilers restore upstream behaviour: const only
+     when ZLIB_CONST is defined, so the public header keeps its upstream
+     meaning and existing non-const uses of next_in/msg keep compiling. */
+#  if defined(__SAFE_C__) || defined(ZLIB_CONST)
 #    define z_const const
 #  else
 #    define z_const
@@ -395,6 +401,37 @@
 
 #ifndef FAR
 #  define FAR
+#endif
+
+/* Safe C annotations (see PORT.md): empty for every compiler but the Safe C
+   compiler, so the public headers keep their meaning everywhere else. */
+#ifdef __SAFE_C__
+#  define Z_NULLABLE _Nullable
+#  define Z_COUNTED_BY(n) __counted_by(n)
+#  define Z_SIZED_BY(n) __sized_by(n)
+#  define Z_UNCHECKED _Unchecked
+#  define Z_NULL_TERMINATED __null_terminated
+#  define Z_UNSAFE_INDEXABLE __unsafe_indexable
+#  define Z_OWNED _Owned
+#  define Z_STATIC _Static
+#else
+#  define Z_NULLABLE
+#  define Z_COUNTED_BY(n)
+#  define Z_SIZED_BY(n)
+#  define Z_UNCHECKED
+#  define Z_NULL_TERMINATED
+#  define Z_UNSAFE_INDEXABLE
+#  define Z_OWNED
+#  define Z_STATIC
+#endif
+
+/* A parameter that carries a bounds count for Safe C but is not otherwise
+   used: marked unused for the other compilers, so -Wunused-parameter is
+   quiet there. */
+#ifdef __SAFE_C__
+#  define Z_COUNT_PARAM
+#else
+#  define Z_COUNT_PARAM __attribute__((unused))
 #endif
 
 #if !defined(__MACTYPES__)
