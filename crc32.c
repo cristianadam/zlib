@@ -32,10 +32,9 @@
 
 #include "zutil.h"      /* for Z_U4, Z_U8, z_crc_t, and FAR definitions */
 
-/* Safe C: the PCLMUL, Zbc and ARM CRC-32 instruction paths load and store
-   memory through unchecked builtins and untyped word pointers, which Safe C
-   refuses. The portable braided/byte-table paths below compute the same CRC.
-   See PORT.md. */
+/* Safe C: PCLMUL and Zbc remain disabled until their cursor contracts are
+   ported.  ARM64 CRC/PMULL uses the 0.5.27 __unsafe function support; its
+   input and word cursors are bounded by len and the zlib API contract. */
 #ifdef __SAFE_C__
 #  define Z_NO_PCLMUL
 #  define Z_NO_ZBC
@@ -254,9 +253,7 @@
 
   The build can define Z_NO_ARMCRC32_RT to disallow the run-time check.
  */
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(Z_U8) && \
-    !defined(__SAFE_C__)
-   /* Safe C: the ARM CRC-32 instruction path is unchecked; see above. */
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(Z_U8)
 #  define ARMCRC32_WORD 8               /* eight bytes per instruction */
 #elif defined(__arm__) && defined(Z_U4) && !defined(__SAFE_C__)
 #  define ARMCRC32_WORD 4               /* four bytes per instruction */
@@ -1140,7 +1137,7 @@ typedef Z_U4 arm_word_t;
 /* Return the carry-less product of c and and the value represented by the
    table t from batch_t[]. The table speeds up the multiplication by doing
    four bits of c at a time. */
-local Z_U8 clmul_soft(z_crc_t c, const Z_U8 *t) {
+local Z_U8 clmul_soft(z_crc_t c, const Z_U8 * Z_COUNTED_BY(16) t) {
     Z_U8 p;
     int j;
 
@@ -1153,7 +1150,8 @@ local Z_U8 clmul_soft(z_crc_t c, const Z_U8 *t) {
 /* Return the CRC through three sequential streams of batch[k] bytes, given
    crc, the running CRC through the first stream, and crc1 and crc2, the CRCs
    of the second and third streams each starting from zero. */
-local ARMCRC32_ATTR uLong batch_soft(uLong crc, uLong crc1, uLong crc2,
+Z_SIMD_UNSAFE local ARMCRC32_ATTR uLong batch_soft(uLong crc, uLong crc1,
+                                     uLong crc2,
                                      unsigned k) {
     Z_U8 p;
     uLong c;
@@ -1166,7 +1164,8 @@ local ARMCRC32_ATTR uLong batch_soft(uLong crc, uLong crc1, uLong crc2,
 #endif
 
 #ifdef ARMPMULL
-local ARMPMULL_ATTR uLong batch_pmull(uLong crc, uLong crc1, uLong crc2,
+Z_SIMD_UNSAFE local ARMPMULL_ATTR uLong batch_pmull(uLong crc, uLong crc1,
+                                      uLong crc2,
                                       unsigned k) {
     Z_U8 p;
     uLong c;
@@ -1207,8 +1206,11 @@ local int arm_pmull(void) {
 #endif /* !Z_NO_ARMCRC32_BATCH */
 
 /* Return the CRC-32 of len bytes at buf using ARM hardware instructions. */
-local ARMCRC32_ATTR uLong crc32_arm(uLong crc, const unsigned char FAR *buf,
-                                    z_size_t len) {
+/* The unchecked cursors are used only inside this audited hardware kernel;
+   len and the caller's buffer contract bound every access. */
+Z_SIMD_UNSAFE local ARMCRC32_ATTR uLong crc32_arm(uLong crc,
+    const unsigned char FAR * Z_NULLABLE Z_UNSAFE_INDEXABLE buf,
+    z_size_t len) {
 #ifdef ARMPMULL
     int pm;
 #endif
@@ -1218,7 +1220,7 @@ local ARMCRC32_ATTR uLong crc32_arm(uLong crc, const unsigned char FAR *buf,
     z_size_t n;
     unsigned k;
 #endif
-    const arm_word_t *word;
+    const arm_word_t * Z_UNSAFE_INDEXABLE word;
     arm_word_t val0, val1, val2;
     z_size_t i;
     z_size_t num;
@@ -1318,7 +1320,8 @@ local ARMCRC32_ATTR uLong crc32_arm(uLong crc, const unsigned char FAR *buf,
 uLong ZEXPORT crc32_z(uLong crc,
                       const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
                       z_size_t len) {
-    return crc32_arm(crc, buf, len);
+    const unsigned char FAR * Z_UNSAFE_INDEXABLE arm_buf = buf;
+    return crc32_arm(crc, arm_buf, len);
 }
 #endif
 
@@ -2486,7 +2489,8 @@ local ZBC_NOINLINE uLong crc32_first(uLong crc, const unsigned char FAR *buf,
 
 /* ========================================================================= */
 #ifdef ARMCRC32_RT
-local uLong crc32_soft(uLong crc, const unsigned char FAR *buf,
+local uLong crc32_soft(uLong crc,
+                       const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
                        z_size_t len) {
 #elif defined(PCLMUL)
 /* Not inlined into crc32_z(), so that its saving and restoring of registers
@@ -2802,6 +2806,7 @@ uLong ZEXPORT crc32_z(uLong crc,
                       const unsigned char FAR *Z_NULLABLE Z_COUNTED_BY(len) buf,
                       z_size_t len) {
     int caps;
+    const unsigned char FAR * Z_UNSAFE_INDEXABLE arm_buf = buf;
 
 #if Z_ARMCRC32_PROBE_LEN > 0
     /* For a few bytes, the byte table is faster than finding out whether the
@@ -2813,15 +2818,15 @@ uLong ZEXPORT crc32_z(uLong crc,
 #endif /* DYNAMIC_CRC_TABLE */
         crc = (~crc) & 0xffffffff;
         while (len) {
-            len--;
-            crc = (crc >> 8) ^ crc_table[(crc ^ *buf++) & 0xff];
+            crc = (crc >> 8) ^ crc_table[(crc ^ *buf) & 0xff];
+            _Set(buf, len, buf + 1, len - 1);
         }
         return crc ^ 0xffffffff;
     }
 #endif
     caps = arm_caps(ARM_HAVE_CRC32);
     if (caps & ARM_HAVE_CRC32)
-        return crc32_arm(crc, buf, len);
+        return crc32_arm(crc, arm_buf, len);
     return crc32_soft(crc, buf, len);
 }
 #endif /* ARMCRC32_RT */

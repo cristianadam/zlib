@@ -7,10 +7,11 @@
 
 #include "zutil.h"
 
-/* Safe C: the vector paths (NEON, SSSE3, RVV) read memory through unchecked
-   compiler builtins, which Safe C refuses. The portable C path below computes
-   the same checksum. See PORT.md. */
-#ifdef __SAFE_C__
+/* Safe C 0.5.27 permits the ARM64 NEON path in __unsafe functions.  Keep the
+   other vector paths disabled until their cursor contracts are ported.  The
+   unchecked input cursor is bounded by the len argument and zlib's API
+   contract; the vector builtins themselves cannot be checked by Safe C. */
+#if defined(__SAFE_C__) && !defined(__aarch64__) && !defined(_M_ARM64)
 #  define Z_NO_ADLER32_SIMD
 #endif
 
@@ -365,7 +366,8 @@ local unsigned adler32_sum32(uint32x4_t v) {
   at a time and then the 16 or 0 bytes left. Each piece adds to s2 its length
   times the s1 of the block before the piece, and the piece times its weights.
  */
-local void adler32_pieces(uint32x4_t *s1v, uint32x4_t *s2v, const Bytef *buf,
+Z_SIMD_UNSAFE local void adler32_pieces(uint32x4_t *s1v, uint32x4_t *s2v,
+                          const Bytef * Z_UNSAFE_INDEXABLE buf,
                           unsigned n) {
     uint8x16_t x0, x1, t0, t1;
     uint16x8_t h, g, p;
@@ -447,8 +449,9 @@ local void adler32_pieces(uint32x4_t *s1v, uint32x4_t *s2v, const Bytef *buf,
 
   For NEON_ALIGN bytes or more, sum the bytes up to the next 16-byte boundary.
  */
-NOINLINE
-local uLong adler32_simd(uLong adler, const Bytef *buf, z_size_t len) {
+Z_SIMD_UNSAFE NOINLINE
+local uLong adler32_simd(uLong adler,
+                         const Bytef * Z_UNSAFE_INDEXABLE buf, z_size_t len) {
     uint8x16_t x0, x1;
     uint16x8_t ha, hb, c0, c1, c2, c3;
 #if NEON_QUARTERS == 4
@@ -864,11 +867,12 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *Z_NULLABLE Z_COUNTED_BY(len) b
 #ifdef ADLER32_SIMD
     /* use the vector instructions if they are available and it's worth it */
     if (len >= ADLER32_SIMD_MIN && ADLER32_SIMD_HAVE()) {
+        const Bytef * Z_UNSAFE_INDEXABLE simd_buf = buf;
         if (adler >= BASE)
             adler -= BASE;
         if (sum2 >= BASE)
             sum2 -= BASE;
-        return adler32_simd(adler | (sum2 << 16), buf, len);
+        return adler32_simd(adler | (sum2 << 16), simd_buf, len);
     }
 #endif
 

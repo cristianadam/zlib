@@ -412,6 +412,7 @@
 #  define Z_UNCHECKED _Unchecked
 #  define Z_NULL_TERMINATED __null_terminated
 #  define Z_UNSAFE_INDEXABLE __unsafe_indexable
+#  define Z_SIMD_UNSAFE __unsafe
 #  define Z_OWNED _Owned
 #  define Z_STATIC _Static
 #else
@@ -421,6 +422,7 @@
 #  define Z_UNCHECKED
 #  define Z_NULL_TERMINATED
 #  define Z_UNSAFE_INDEXABLE
+#  define Z_SIMD_UNSAFE
 #  define Z_OWNED
 #  define Z_STATIC
 #endif

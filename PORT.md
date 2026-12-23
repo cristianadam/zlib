@@ -4,7 +4,7 @@ The port of zlib 1.4.0.1-motley (branch `safe-c`) to Safe C, following the
 conventions of the two reference ports:
 `safe-c-project/lz4-safe-c` and `safe-c-project/zstd-safe`.
 
-**Toolchain**: Safe C 0.5.25. The scripts find the compiler via
+**Toolchain**: Safe C 0.5.27. The scripts find the compiler via
 `safe-c-env.sh`, in this order: `$SAFECXX`, then `safecc`/`safec++` on
 `PATH`, then `$SAFE_C_LOCAL` (a toolchain bin directory or the compiler
 path), then `~/Tools/safe-c-*/bin/safecc` (the release package unpacks to a
@@ -38,7 +38,7 @@ Results at the last commit:
 | Round trip (compress + decompress, 5 files) | **pass** |
 | Byte-identical output vs the plain-clang build (gzip MTIME normalized) | **pass** (5/5 files) |
 | Cross-decode (each build decodes the other's output) | **pass** (5/5 files) |
-| `example` self-test (Safe C library) | **pass**, output matches the plain build except the two SIMD "compiled in" lines (Safe C disables the asm/SIMD paths; the portable C paths compute identical results, as the byte-identical gates prove) |
+| `example` self-test (Safe C library) | **pass**, output matches the plain build after filtering the two architecture-dependent SIMD "compiled in" lines on both sides |
 | `safe-c-test.sh` total | **21 / 21** (19 functional + 2 Safe C front-end/warning gates; see below) |
 
 ## Scripts
@@ -51,50 +51,6 @@ Results at the last commit:
 | `errs.sh <file.c>` | ownership errors of one file, with line numbers |
 | `check-one.sh <file.c>` | ownership error count of one file |
 
-## Performance
-
-Measured on this machine (Apple arm64, both builds `-O2`, the Safe C library
-exactly as `safe-c-test.sh` builds it), on a 26.6 MB mixed text/source/PDF
-input, best of 5 runs. Two harnesses: `minigzip -6` end to end, and small
-raw-stream harnesses (raw deflate / raw inflate, no wrapper and no
-checksums) that isolate the compression core from the checksum paths.
-
-### Core (raw streams, no checksums)
-
-| Operation | plain | safe-c | ratio |
-|---|---|---|---|
-| raw inflate | 58.3 ms (456 MB/s) | 58.8 ms (452 MB/s) | 1.01x |
-| raw deflate -6 | 1114 ms | 1151 ms | 1.03x |
-| raw deflate -9 | 2677 ms | 2713 ms | 1.01x |
-| raw deflate -1 | 190 ms | 261 ms | 1.37x |
-
-The Safe C core is at parity for inflate and levels 6/9: the run-time bounds
-checks cost ~1-3%. Level 1 is the outlier (+37%): it does the least per-byte
-work, so the fixed overhead of the checks and the non-SWAR match loops weighs
-relatively more. This is better than the ~1.16-1.6x residual the reference
-ports report.
-
-### Checksums (SIMD/asm paths disabled under `__SAFE_C__`)
-
-| | plain | safe-c | ratio |
-|---|---|---|---|
-| adler32 | 7.5 ms | 15.7 ms | 2.1x |
-| crc32 | 10.1 ms | 71.9 ms | 7.1x |
-
-### End to end (`minigzip -6`)
-
-| | plain | safe-c | ratio |
-|---|---|---|---|
-| compress | 1110 ms | 1208 ms | 1.09x |
-| decompress | 73 ms | 137 ms | 1.88x |
-
-The decompression gap is almost entirely the disabled hardware CRC-32, not
-the Safe C code: the gzip trailer check runs crc32 over all 26.6 MB, and the
-portable path costs ~62 ms more - ~96% of the 64.5 ms decompression
-difference. The inflate core itself is at parity (1.01x). Re-enabling the
-pclmul/zb and SIMD checksum paths (or optimizing the portable crc32) would
-bring end-to-end close to the core's ratio.
-
 ## Design
 
 ### Annotation macros
@@ -102,7 +58,7 @@ bring end-to-end close to the core's ratio.
 All annotations go through macros defined in `zconf.h` (empty for every
 compiler but the Safe C compiler), so the public headers keep their meaning
 everywhere: `Z_NULLABLE`, `Z_COUNTED_BY(n)`, `Z_SIZED_BY(n)`, `Z_UNCHECKED`,
-`Z_UNSAFE_INDEXABLE`, `Z_OWNED`, `Z_STATIC`, `Z_COUNT_PARAM`. Raw
+`Z_UNSAFE_INDEXABLE`, `Z_SIMD_UNSAFE`, `Z_OWNED`, `Z_STATIC`, `Z_COUNT_PARAM`. Raw
 `_Nullable`/`_Owned`/... appear only in `.c` bodies and in the Safe C helper
 functions, never in the public structs.
 
@@ -190,11 +146,14 @@ Lessons learned while debugging — these shaped the code:
 
 ### SIMD / assembly paths
 
-Disabled under `__SAFE_C__`: `adler32.c` defines `Z_NO_ADLER32_SIMD`;
-`crc32.c` defines `Z_NO_PCLMUL`/`Z_NO_ZBC`, undefs the braided `W`, and
-guards `ARMCRC32_WORD` with `!defined(__SAFE_C__)`. The portable C paths
+On ARM64, `adler32.c` enables NEON and `crc32.c` enables ARM CRC/PMULL under
+`__SAFE_C__` using Safe C 0.5.27 function-level `__unsafe` and
+`Z_UNSAFE_INDEXABLE` cursors. The input lengths and buffer contracts bound
+those cursors; the vector/assembly builtins remain the explicit trust
+boundary. PCLMUL, Zbc, the braided `W` path, and other architectures remain
+disabled under `__SAFE_C__` pending their own ports. The portable C paths
 compute identical results (the byte-identical and cross-decode gates prove
-it; the `example` outputs match apart from the two "compiled in" lines).
+it).
 
 ### Callbacks (inflateBack)
 

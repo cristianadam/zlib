@@ -60,12 +60,12 @@ done
 "$B/safec/example" > "$B/ex_safec.txt" 2>&1; es=$?
 "$B/plain/example" > "$B/ex_plain.txt" 2>&1; ep=$?
 chk "example exit codes" test "$es" -eq 0 -a "$ep" -eq 0
-# The Safe C build disables the adler32/crc32 SIMD and hardware paths (see
-# PORT.md), so its "Compile flags" section lacks those two lines; the portable
-# C paths compute identical results (the byte-identical gates above prove it).
-# Compare the outputs with those two lines excluded.
+# ARM64 Safe C builds now include the NEON/CRC paths too.  Filter the two
+# feature-report lines on both sides so this test also works on architectures
+# where the Safe C port still uses the portable paths.
 grep -v 'vector code compiled in\|hardware code compiled in' "$B/ex_plain.txt" > "$B/ex_plain_filt.txt"
-chk "example output matches plain" diff "$B/ex_plain_filt.txt" "$B/ex_safec.txt"
+grep -v 'vector code compiled in\|hardware code compiled in' "$B/ex_safec.txt" > "$B/ex_safec_filt.txt"
+chk "example output matches plain" diff "$B/ex_plain_filt.txt" "$B/ex_safec_filt.txt"
 
 # Gzip-header regression (the deflateSetHeader path; see PORT.md's review
 # pass): both builds must compress identically and round-trip. The Safe C

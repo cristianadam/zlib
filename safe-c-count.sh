@@ -12,7 +12,10 @@ safe_c_require
 CC=$SAFECC
 FILES="adler32.c compress.c crc32.c deflate.c infback.c inffast.c inflate.c
 inftrees.c trees.c uncompr.c"
-FLAGS="-fsafe-c -fsyntax-only -ferror-limit=0 -w -I."
+# 0.5.27 diagnoses older, now-unneeded __unsafe helpers in shared headers.
+# They are not front-end safety errors; keep the same warning policy as the
+# libpng gate and the Safe C build in safe-c-test.sh.
+FLAGS="-fsafe-c -fsyntax-only -ferror-limit=0 -Wno-unused-unsafe -w -I."
 tf=0; ta=0; tw=0
 printf '%6s %6s %6s\n' front all warn
 for f in $FILES; do
